@@ -2,9 +2,10 @@
 
 ## E/F 本地查询与研究接口
 
-同一进程提供 `/mcp`、`/dashboard/`、`/api/*`、`/healthz`、`/readyz`。API 默认要求
-`BAOSTOCK_HTTP_TOKEN`，控制台右上角输入令牌后以 Bearer 头发送；仅显式设置
-`BAOSTOCK_HTTP_DEV_MODE=true` 且请求来自本机回环地址时允许免令牌。
+同一进程提供 `/mcp`、`/dashboard/`、`/api/*`、`/healthz`、`/readyz`。HTTP MCP 和 API 共用 `BAOSTOCK_HTTP_TOKEN`。
+MCP 客户端须在每个请求上发送 `Authorization: Bearer <token>`，控制台在右上角输入同一令牌。
+缺少或错误的凭据返回 401，服务端未配置令牌返回 503。
+仅 API 在显式设置 `BAOSTOCK_HTTP_DEV_MODE=true` 且请求来自本机回环地址时允许免令牌。
 `/healthz` 检查本地数据库与任务服务，`/readyz` 表示本地查询可服务，均单独报告上游状态。
 
 `GET /api/stocks`、`GET /api/stocks/{code}/daily`、`GET /api/stocks/{code}/financials`
@@ -171,13 +172,13 @@ gateway:
 ```bash
 mkdir -p data
 cp .env.example .env
-# 编辑 .env：BAOSTOCK_USER_ID / BAOSTOCK_PASSWORD / BAOSTOCK_HOST_DATA_DIR（SSD 目录）
+# 编辑 .env：BAOSTOCK_USER_ID / BAOSTOCK_PASSWORD / BAOSTOCK_HOST_DATA_DIR（SSD 目录）/ BAOSTOCK_HTTP_TOKEN
 docker compose up -d --build
 ```
 
 - 容器内固定使用 `/data`，实际落盘 `BAOSTOCK_HOST_DATA_DIR/baostock.sqlite3`（示例 `/volume3/docker-data/baostock-runner/data`）。不要把数据库放进镜像层。
 - 登录凭据只从环境变量读取，不写入审计日志/SQLite/MCP 返回值；不要提交 `.env`。
-- Docker 默认 Streamable HTTP，MCP 端点 `http://NAS_IP:8000/mcp`（多客户端共享 Gateway、队列与 BaoStock 会话）。
+- Docker 默认 Streamable HTTP，MCP 端点 `http://NAS_IP:8002/mcp`（多客户端共享 Gateway、队列与 BaoStock 会话）。
 - 生产只运行一个 `baostock-runner` 容器实例，不要多副本/多进程直连 BaoStock。
 - 开发用 `BAOSTOCK_OFFLINE=true` 免网络/免账号验证 MCP 线路。
 
@@ -185,7 +186,7 @@ docker compose up -d --build
 
 ```bash
 docker compose ps
-curl -i http://127.0.0.1:8000/mcp
+curl -fsS http://127.0.0.1:8002/readyz  # 仓库 Compose 映射 8002:8000
 # MCP 调用管理工具查看回填状态与覆盖度
 get_backfill_status    # fetcher 状态、预算拆分、任务统计
 get_market_coverage    # 各表行数与新鲜度

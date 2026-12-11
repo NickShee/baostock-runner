@@ -13,7 +13,7 @@ import uuid
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, FileResponse, RedirectResponse, PlainTextResponse
-from starlette.routing import Route
+from starlette.routing import Route, compile_path, get_route_path
 
 from .query import QueryService, valid_code, valid_date
 from .research import ResearchService
@@ -21,19 +21,23 @@ from .backtest import BacktestService
 
 
 class ApiAuth(BaseHTTPMiddleware):
-    def __init__(self, app, token: str, dev_mode: bool):
+    def __init__(self, app, token: str, dev_mode: bool, mcp_path: str):
         super().__init__(app)
         self.token, self.dev_mode = token, dev_mode
+        self.mcp_path = compile_path(mcp_path.rstrip("/") or "/")[0]
 
     async def dispatch(self, request, call_next):
-        if request.url.path.startswith("/api/"):
-            if self.dev_mode and request.client and request.client.host in {"127.0.0.1", "::1"}:
+        path = get_route_path(request.scope)
+        is_mcp = self.mcp_path.fullmatch(path.rstrip("/") or "/") is not None
+        if is_mcp or path.startswith("/api/"):
+            if not is_mcp and self.dev_mode and request.client and request.client.host in {"127.0.0.1", "::1"}:
                 return await call_next(request)
             provided = request.headers.get("authorization", "")
             if not self.token:
                 return JSONResponse({"error": "BAOSTOCK_HTTP_TOKEN is not configured"}, status_code=503)
-            if not hmac.compare_digest(provided, "Bearer " + self.token):
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            if not hmac.compare_digest(provided.encode(), ("Bearer " + self.token).encode()):
+                return JSONResponse({"error": "unauthorized"}, status_code=401,
+                                    headers={"WWW-Authenticate": "Bearer"})
         return await call_next(request)
 
 
@@ -249,6 +253,6 @@ def build_http_app(mcp, gateway, fetcher, settings):
     ]
     app = mcp.streamable_http_app()
     app.router.routes.extend(routes)
-    app.add_middleware(ApiAuth, token=os.getenv("BAOSTOCK_HTTP_TOKEN", ""),
+    app.add_middleware(ApiAuth, mcp_path=mcp.settings.streamable_http_path, token=os.getenv("BAOSTOCK_HTTP_TOKEN", ""),
                        dev_mode=os.getenv("BAOSTOCK_HTTP_DEV_MODE", "false").lower() == "true")
     return app
