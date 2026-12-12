@@ -1,7 +1,8 @@
 """Shared, local-first query contracts for MCP and HTTP."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+from .timeutil import is_before_check_time, parse_check_time
 import base64
 import binascii
 import re
@@ -64,9 +65,16 @@ class QueryService:
         if not selected or set(selected) - DAILY_FIELDS:
             raise ValueError("invalid daily fields")
         rows = self.storage.get_daily_bars(code, "d", flags[adjust], start_date, end_date)
-        coverage = self.storage.get_daily_coverage([code], start_date, end_date, flags[adjust])
+        days = self.storage.trading_days(start_date, end_date)
+        coverage = self.storage.get_daily_coverage([code], start_date, end_date, flags[adjust], trade_dates=days)
+        if not days and not rows and coverage["status"] == "complete":
+            coverage["status"] = "non_trading" if self.storage.calendar_max_date() and self.storage.calendar_max_date() >= end_date else "unknown"
+        actual = rows[-1]["date"] if rows else None
+        target = days[-1] if days else None
+        stale = not actual or bool(target and actual < target)
         rows, next_cursor = page(rows, limit, cursor)
-        meta = {"source": "local_sqlite", "coverage": coverage, "stale": False,
+        meta = {"source": "local_sqlite", "coverage": coverage, "stale": stale,
+                "target_trade_date": target, "actual_trade_date": actual,
                 "date_range": {"start": start_date, "end": end_date},
                 "adjust": adjust, "next_cursor": next_cursor}
         return {"rows": rows, "data": rows, "count": len(rows), "coverage": coverage,
@@ -108,6 +116,14 @@ class QueryService:
         if not codes or len(codes) > 50:
             raise ValueError("codes must contain between 1 and 50 stocks")
         today = self.gateway.clock.business_date().isoformat()
+        cutoff = today
+        if hasattr(self.gateway.clock, "now_shanghai"):
+            check = getattr(self.storage.settings, "daily_check_time", "18:00")
+            if is_before_check_time(self.gateway.clock.now_shanghai(), parse_check_time(check)):
+                cutoff = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+        target = self.storage.latest_trade_date(cutoff)
+        calendar_max = self.storage.calendar_max_date()
+        calendar_known = bool(calendar_max and calendar_max >= cutoff)
         rows = []
         columns = ["date", "code", "open", "high", "low", "close", "volume", "amount", "pctChg", "turn"]
         for code in codes:
@@ -121,8 +137,14 @@ class QueryService:
             latest_date = row[0] if row and row[0] else today
             result = self.daily(code, latest_date, latest_date, adjust)
             latest = result["rows"][-1:] if result["rows"] else []
+            actual = latest[0]["date"] if latest else None
+            result["metadata"].update(target_trade_date=target, actual_trade_date=actual,
+                                      calendar_through=calendar_max,
+                                      suspended=bool(latest and latest[0].get("tradestatus") == "0"),
+                                      stale=not calendar_known or not target or not actual or actual < target)
             rows.append({"code": code, "frequency": "d", "adjustflag": flag,
                          "columns": columns, "rows": [[row.get(key) for key in columns] for row in latest],
                          "data": latest, "cache_hit": True, "incremental": True,
                          "metadata": result["metadata"]})
-        return {"data": rows, "count": len(rows), "metadata": {"source": "local_sqlite"}}
+        return {"data": rows, "count": len(rows), "metadata": {"source": "local_sqlite",
+                "target_trade_date": target, "stale": any(item["metadata"]["stale"] for item in rows)}}

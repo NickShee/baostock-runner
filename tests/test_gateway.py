@@ -189,6 +189,9 @@ class GatewayTest(unittest.TestCase):
         module.query_history_k_data_plus = fake.query_history_k_data_plus
         self._saved_bs = sys.modules.get("baostock")
         sys.modules["baostock"] = module
+        factory = patch.object(BaoStockGateway, "_new_sdk", return_value=module)
+        factory.start()
+        self.addCleanup(factory.stop)
 
     def tearDown(self):
         saved = getattr(self, "_saved_bs", None)
@@ -445,7 +448,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_watchdog_busy_stall_detected(self):
         """忙碌停滞触发：worker 正在执行 Job（_busy=True）且心跳停滞超过阈值时，
-        _watchdog_tick 必须返回 True（应终止进程由容器重启）。"""
+        _watchdog_tick 必须返回 True（应回收阻塞的 SDK 会话）。"""
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
                 db_path=os.path.join(directory, "data.sqlite3"),

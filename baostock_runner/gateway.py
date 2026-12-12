@@ -17,6 +17,7 @@ from weakref import WeakValueDictionary
 
 from .config import Settings
 from .storage import Storage
+from .sdk_process import SdkProcess
 from .timeutil import Clock
 
 
@@ -86,7 +87,7 @@ class BaoStockGateway:
         self.last_activity = time.monotonic()
         self.session_lock = threading.Lock()
         # worker 心跳：worker 每处理一个 Job（以及大数据量遍历中定期）刷新。
-        # watchdog 线程发现心跳停滞超过阈值即终止进程，由容器 restart 自动拉起。
+        # 上游阻塞时仅回收独立 SDK 进程。
         self.last_heartbeat = time.monotonic()
         # 忙碌标志：仅在上游登录或执行 Job 时才要求刷新心跳。
         # 空闲（队列为空）是正常状态而非卡死，否则 watchdog 会周期性误杀空闲进程。
@@ -97,6 +98,7 @@ class BaoStockGateway:
         self._recovered_at: str | None = None
         self._restart_path = Path(self.settings.db_path).with_suffix(".watchdog.json")
         self.last_automatic_restart = self._load_automatic_restart()
+        self._sdk = None
         self.worker = threading.Thread(target=self._worker, name="baostock-single-worker", daemon=True)
         self.worker.start()
         self.watchdog = None
@@ -120,6 +122,8 @@ class BaoStockGateway:
                 if job is not None:
                     self._finish(job, False, RuntimeError("BaoStock gateway is shutting down"), "shutdown")
             self.jobs.put_nowait((-1, next(self._seq), None))
+        if self._sdk is not None:
+            self._sdk.abort()
         self.worker.join(timeout=10)
         if self.watchdog is not None:
             self.watchdog.join(timeout=2)
@@ -251,26 +255,37 @@ class BaoStockGateway:
 
         with lock:
             local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
+            days = self.storage.trading_days(start_date, end_date)
+            missing = set(days).difference(row["date"] for row in local)
+            # A partial projection or an interior gap must not be hidden by a recent tail.
+            incomplete = bool(missing) or any(
+                row.get("tradestatus") != "0" and any(row.get(key) is None for key in columns)
+                for row in local)
             if forward:
                 stored_dates = self.storage.get_daily_bar_dates(code, frequency, adjustflag)
-                query_params = self._forward_daily_query(params, columns, stored_dates, bool(local), force_refresh)
+                query_params = self._forward_daily_query(params, columns, stored_dates, bool(local), force_refresh or incomplete)
             else:
                 latest = self.storage.latest_daily_bar(code, frequency, adjustflag)
-                if force_refresh or latest is None or not local:
+                if force_refresh or latest is None or not local or incomplete:
                     query_params = params
                 elif latest < end_date:
                     query_params = dict(params, start_date=latest)
                 else:
                     query_params = None
-            fetched = False
+            fetched = stale = False
             if query_params is not None:
+                if not forward:
+                    fields = dict.fromkeys(["date", "code", *columns])
+                    query_params = dict(query_params, fields=",".join(fields))
                 result = self.call("query_history_k_data_plus", query_params,
                                    use_cache=use_cache and not (force_refresh or forward),
                                    priority=priority, origin=origin)
                 new_rows = result["data"]
+                stale = bool(result.get("stale"))
                 if forward and set(stored_dates).difference(row.get("date") for row in new_rows):
                     raise RuntimeError(f"Incomplete BaoStock forward-adjusted history for {code}")
-                self.storage.put_daily_bars(code, frequency, adjustflag, new_rows, merge=True)
+                if not stale:
+                    self.storage.put_daily_bars(code, frequency, adjustflag, new_rows, merge=True)
                 fetched = not result["cache_hit"]
                 local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
         rows = [[row.get(field) for field in columns] for row in local]
@@ -281,6 +296,7 @@ class BaoStockGateway:
             "columns": columns,
             "rows": rows,
             "cache_hit": not fetched,
+            "stale": stale,
             "incremental": True,
             "force_refresh": force_refresh,
             "request_count_today": self.storage.usage_today_conservative(),
@@ -300,6 +316,12 @@ class BaoStockGateway:
         fields = dict.fromkeys(["date", "code", "open", "high", "low", "close", "preclose", *columns])
         return dict(params, fields=",".join(fields), start_date=start, end_date=end)
 
+    def _new_sdk(self):
+        timeout = max(1, min(90, self.settings.watchdog_timeout_seconds,
+                             int(self.settings.foreground_request_deadline_seconds / 2)))
+        self._sdk = SdkProcess(timeout, self.settings.max_result_rows)
+        return self._sdk
+
     def _worker(self):
         bs = None
         logged_in = False
@@ -307,8 +329,7 @@ class BaoStockGateway:
             if not self.settings.offline:
                 if bool(self.settings.user_id) != bool(self.settings.password):
                     raise RuntimeError("BAOSTOCK_USER_ID and BAOSTOCK_PASSWORD must be provided together")
-                import baostock as bs_module
-                bs = bs_module
+                bs = self._new_sdk()
                 logged_in = self._login_at_startup(bs)
                 if not logged_in:
                     return
@@ -351,8 +372,14 @@ class BaoStockGateway:
                 if job is not None:
                     self._finish(job, False, exc, "startup_failed")
         finally:
-            if logged_in and bs is not None:
-                bs.logout()
+            try:
+                if logged_in and bs is not None and (not self._sdk or bs.is_login()):
+                    bs.logout()
+            except Exception:
+                pass
+            finally:
+                if self._sdk is not None:
+                    self._sdk.close()
 
     def _login_at_startup(self, bs) -> bool:
         """Retry transient failures in the single worker while SQLite stays available."""
@@ -481,12 +508,12 @@ class BaoStockGateway:
                 # 等待任务或登录退避时，心跳无需刷新。
                 return False
             idle = time.monotonic() - self.last_heartbeat
-            if idle > timeout:
+            if idle > timeout and (self._sdk is None or self._upstream_operation):
                 job = self._active_job
                 operation = self._upstream_operation or (job.method if job else "gateway_startup")
                 print(
                     f"[watchdog] CRITICAL: gateway worker heartbeat stalled for {idle:.0f}s "
-                    f"(> {timeout}s). Killing process to trigger container restart.",
+                    f"(> {timeout}s). Recycling isolated SDK session.",
                     flush=True,
                 )
                 self._write_automatic_restart({
@@ -502,17 +529,12 @@ class BaoStockGateway:
         return False
 
     def _watchdog_loop(self):
-        """worker 心跳看门狗线程：见 _watchdog_tick；停滞时 os._exit(1) 触发容器重启。
-
-        背景：baostock 免费服务在半开连接下可能让 rs.next() 进入用户态死循环，
-        worker 线程被占死，queue 中的 Job 全部排队无人处理（fetcher/MCP 同时阻塞），
-        而进程表面仍存活（uvicorn 正常响应健康检查），实际数据零进展、CPU 空转。
-        此时唯一可靠的自愈路径是终止进程，让 restart: unless-stopped 拉起重来。
-        """
+        """Interrupt blocked SDK I/O without killing the ASGI or research workers."""
         interval = max(5, self.settings.watchdog_check_interval_seconds)
         while not self.stop_event.is_set():
-            if self._watchdog_tick():
-                os._exit(1)
+            if self._watchdog_tick() and self._sdk is not None:
+                self._sdk.abort()
+                self._beat()
             self.stop_event.wait(interval)
 
     def _session_fresh(self) -> bool:
@@ -530,7 +552,8 @@ class BaoStockGateway:
                             bs.logout()
                 except Exception:
                     pass
-                time.sleep(1)
+                if self.stop_event.wait(1):
+                    raise RuntimeError("gateway is shutting down")
                 self._record_attempt("session_login", {}, "relogin")
                 with self._track_upstream("session_login"):
                     login = (bs.login(user_id=self.settings.user_id, password=self.settings.password)
@@ -602,7 +625,7 @@ class BaoStockGateway:
             raise RuntimeError("Daily BaoStock request hard limit reached")
         if self.settings.offline:
             return self._execute(bs, method, p, use_cache)
-        if not self._session_fresh():
+        if not self._session_fresh() or (self._sdk is not None and not bs.is_login()):
             self._reconnect(bs)
         try:
             return self._execute(bs, method, p, use_cache)
@@ -651,6 +674,8 @@ class BaoStockGateway:
                                         "request_id": self._active_job.request_id if self._active_job else "gateway-session",
                                         "operation": f"query_attempt_{attempt + 1}", "status": "exception",
                                         "error_type": type(exc).__name__, "error": str(exc)[:1000]}, self.settings.audit_log_max_bytes)
+                    if self._sdk is not None and not bs.is_login():
+                        raise ReconnectableFailure(f"SDK disconnected during {method}") from exc
                     if not isinstance(exc, RECONNECTABLE_NETWORK_EXC) or attempt + 1 == attempts:
                         raise
                     self._upstream_state = "retrying"

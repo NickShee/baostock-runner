@@ -24,12 +24,12 @@ class BacktestService:
     def run(self, screen_run_ids: list[str], end_date: str, initial_cash: float = 1_000_000,
             fee_bps: float = 10, slippage_bps: float = 5, max_pending_days: int = 3,
             boundaries: dict[str, dict[str, dict[str, float]]] | None = None,
-            price_snapshot: dict[str, dict[str, dict]] | None = None) -> dict:
+            price_snapshot: dict[str, dict[str, dict]] | None = None, preflight: bool = False) -> dict:
         return self.simulate(screen_run_ids, end_date, initial_cash, fee_bps, slippage_bps,
-                             max_pending_days, boundaries, price_snapshot)
+                             max_pending_days, boundaries, price_snapshot, preflight=preflight)
 
     def simulate(self, screen_run_ids, end_date, initial_cash, fee_bps, slippage_bps,
-                 max_pending_days, boundaries, price_snapshot, *, portfolio=None):
+                 max_pending_days, boundaries, price_snapshot, *, portfolio=None, preflight=False):
         valid_date(end_date)
         if not screen_run_ids or len(screen_run_ids) > 520:
             raise ValueError("1 to 520 screen runs required")
@@ -71,6 +71,32 @@ class BacktestService:
             for bounds in per_day.values():
                 if _finite(bounds.get("up")) is None or _finite(bounds.get("down")) is None or bounds["down"] >= bounds["up"]:
                     raise ValueError("invalid price-limit boundary")
+        if preflight:
+            missing_limits, missing_open, screen_gaps = [], [], []
+            prior = set()
+            for screen in screens:
+                day = screen["asof_date"]
+                screen_gaps.extend({"date": day, "code": r["code"], "reasons": r["reasons"]}
+                                   for r in screen["results"] if r["status"] == "insufficient_data")
+                selected = set(signal[day])
+                start = calendar.index(day) + 1
+                for execution in calendar[start:start + max_pending_days]:
+                    for code in sorted(prior | selected):
+                        bar = bars.get(code, {}).get(execution, {})
+                        if bar.get("tradestatus") == "0":
+                            continue
+                        item = {"date": execution, "code": code}
+                        if bar.get("tradestatus") != "1" or not _finite(bar.get("open")):
+                            missing_open.append(item)
+                        if code not in boundaries.get(execution, {}):
+                            missing_limits.append(item)
+                    if execution in signal:
+                        break
+                prior = selected
+            return {"preflight": True, "signals": len(screens), "price_adjust": "backward",
+                    "missing_limits": missing_limits, "missing_open": missing_open,
+                    "screen_gap_count": len(screen_gaps), "screen_gaps": screen_gaps[:100],
+                    "no_execution_day": calendar[-1] in signal}
         cash = float(initial_cash)
         holdings: dict[str, float] = {}
         pending: dict[str, dict] = {}

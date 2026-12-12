@@ -105,8 +105,8 @@ def build_http_app(mcp, gateway, fetcher, settings):
     def respond(fn):
         async def endpoint(request):
             try:
-                result = fn(request)
-                return JSONResponse(await result if inspect.isawaitable(result) else result)
+                result = await fn(request) if inspect.iscoroutinefunction(fn) else await run_in_threadpool(fn, request)
+                return await run_in_threadpool(JSONResponse, result)
             except (ValueError, TypeError, KeyError) as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
         return endpoint
@@ -126,19 +126,19 @@ def build_http_app(mcp, gateway, fetcher, settings):
         try:
             with gateway.storage._session() as db:
                 db.execute("SELECT 1").fetchone()
-            return JSONResponse({"status": "ok", "database": "ok", "jobs": "ok", "upstream": gateway.health_status()})
+            return JSONResponse({"status": "ok"})
         except Exception as exc:
-            return JSONResponse({"status": "failed", "error": str(exc)}, status_code=503)
+            return JSONResponse({"status": "failed"}, status_code=503)
 
     async def ready(request):
         try:
             with gateway.storage._session() as db:
                 db.execute("SELECT 1 FROM securities LIMIT 1").fetchone()
-            return JSONResponse({"status": "ready", "local_queries": True, "upstream": gateway.health_status()})
+            return JSONResponse({"status": "ready"})
         except Exception as exc:
-            return JSONResponse({"status": "not_ready", "error": str(exc)}, status_code=503)
+            return JSONResponse({"status": "not_ready"}, status_code=503)
 
-    async def status(request):
+    def status(request):
         storage = gateway.storage
         return {"server_time": storage.clock.now_utc().isoformat(),
                 "latest_trade_day": storage.latest_trade_date(gateway.clock.business_date().isoformat()),
@@ -151,7 +151,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
                 "jobs": {ds: storage.job_stats(ds) for ds in ("daily_bars", "financials", "dividends", "adjust_factors")},
                 "last_success": {ds: storage.get_meta(ds) for ds in ("daily_bars", "financials", "dividends", "adjust_factors")}}
 
-    async def coverage(request):
+    def coverage(request):
         s = gateway.storage
         with s._session() as db:
             daily = db.execute("SELECT COUNT(*),COUNT(DISTINCT code),MIN(bar_date),MAX(bar_date) FROM daily_bars").fetchone()
@@ -165,10 +165,10 @@ def build_http_app(mcp, gateway, fetcher, settings):
             rows = db.execute("SELECT dataset,batch_id,error,updated_at,next_retry_at FROM download_jobs WHERE status IN ('retryable_failed','permanent_failed') ORDER BY updated_at DESC LIMIT 20").fetchall()
         return {"errors": [dict(zip(("dataset", "batch_id", "error", "updated_at", "next_retry_at"), r)) for r in rows]}
 
-    async def stocks(request):
+    def stocks(request):
         return query.stocks(request.query_params.get("q", ""), n(request, "limit", 500), request.query_params.get("cursor"))
 
-    async def daily(request):
+    def daily(request):
         code = valid_code(request.path_params["code"])
         today = gateway.clock.business_date().isoformat()
         start = request.query_params.get("start_date", (date.fromisoformat(today) - timedelta(days=365)).isoformat())
@@ -182,7 +182,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
     async def macd_input(request):
         return await run_in_threadpool(query.macd_input, request.path_params["code"])
 
-    async def financials(request):
+    def financials(request):
         return query.financials(request.path_params["code"], request.query_params.get("dataset", "profit"),
                                 n(request, "limit", 500), request.query_params.get("cursor"))
 
@@ -229,7 +229,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
                           with_progress=True)
         return JSONResponse(job, status_code=202)
 
-    async def portfolio_result(request):
+    def portfolio_result(request):
         result = backtest.get(request.path_params["run_id"])
         if "portfolio" not in result:
             raise ValueError("组合回测结果不存在")
@@ -264,7 +264,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
         path = dist / "assets" / name
         return FileResponse(path) if path.is_file() else PlainTextResponse("not found", status_code=404)
 
-    async def job(request):
+    def job(request):
         return jobs.get(request.path_params["job_id"], include_input=request.query_params.get("include_input") == "1")
 
     routes = [

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, NamedTuple
 
-from .timeutil import Clock
+from .timeutil import Clock, shanghai_day
 
 # B-01: schema 版本。当前最新版本为 9。
 # 迁移采用顺序执行：旧库（user_version < SCHEMA_VERSION）逐版本升级；
@@ -21,7 +21,8 @@ JOB_SUCCEEDED = "succeeded"
 JOB_WAITING_DATA = "waiting_data"
 JOB_RETRYABLE_FAILED = "retryable_failed"
 JOB_PERMANENT_FAILED = "permanent_failed"
-JOB_STATES = {JOB_PENDING, JOB_RUNNING, JOB_SUCCEEDED, JOB_WAITING_DATA,
+JOB_EXCLUDED = "excluded"
+JOB_STATES = {JOB_EXCLUDED, JOB_PENDING, JOB_RUNNING, JOB_SUCCEEDED, JOB_WAITING_DATA,
               JOB_RETRYABLE_FAILED, JOB_PERMANENT_FAILED}
 
 # 日线字段映射：上游字段名（baostock 返回键）→ daily_bars 存储列名。
@@ -363,7 +364,7 @@ class Storage:
             db.execute("PRAGMA busy_timeout=30000")
             self._migrate(db)
 
-    # ---------- A-01: 业务日（Asia/Shanghai）预算键与保守读取 ----------
+    # ---------- A-01: 业务日（Asia/Shanghai）预算键 ----------
 
     def _business_day(self) -> str:
         """当前业务日（Asia/Shanghai 日历日）作为预算键。"""
@@ -394,12 +395,12 @@ class Storage:
         a ceiling over the total daily budget and is checked in the same write
         transaction as the total counter.
         """
-        today, legacy_day = self._business_day(), self._utc_day()
+        today = self._business_day()
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
             def count(table: str) -> int:
-                vals = [db.execute(f"SELECT request_count FROM {table} WHERE usage_date=?", (d,)).fetchone() for d in {today, legacy_day}]
-                return max((row[0] for row in vals if row), default=0)
+                row = db.execute(f"SELECT request_count FROM {table} WHERE usage_date=?", (today,)).fetchone()
+                return row[0] if row else 0
             total = count("usage")
             if total >= total_limit:
                 raise RuntimeError("Daily BaoStock request hard limit reached")
@@ -418,14 +419,8 @@ class Storage:
         return self._count_on("usage", self._business_day())
 
     def usage_today_conservative(self) -> int:
-        """A-01: 切换预算日口径期间按新旧计数中较保守的已用量限制请求。
-
-        旧版本以 UTC 日期为预算键；切换后新键为上海业务日。迁移当天新旧键可能
-        并存（UTC 与上海相差 8 小时），取两者较大值，避免"重置额度"导致超限。
-        不删除旧记录，保留原语义。
-        """
-        return max(self._count_on("usage", self._business_day()),
-                   self._count_on("usage", self._utc_day()))
+        """Legacy UTC counters must never roll into a new day."""
+        return self.usage_today()
 
     def usage_today_legacy_utc(self) -> int:
         """旧口径（UTC 日）已用量，仅用于迁移期对账，不用于新请求限制。"""
@@ -444,9 +439,7 @@ class Storage:
         return self._count_on("download_usage", self._business_day())
 
     def download_usage_today_conservative(self) -> int:
-        """切换期间较保守的下载已用量（新旧键取大）。"""
-        return max(self._count_on("download_usage", self._business_day()),
-                   self._count_on("download_usage", self._utc_day()))
+        return self.download_usage_today()
 
     def _connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
@@ -718,7 +711,7 @@ class Storage:
                 ORDER BY observed_at""", (code, frequency, adjustflag, start_date, end_date)).fetchall()
         chosen = {}
         for d, raw, observed in versions + rows:
-            if observed[:10] <= observed_on_or_before:
+            if (shanghai_day(observed) or "unknown") <= observed_on_or_before:
                 prior = chosen.get(d)
                 if prior is None or prior[0] < observed:
                     payload = json.loads(raw) if raw else {}
@@ -875,7 +868,7 @@ class Storage:
             eligible_dates = [d for d in expected_dates
                               if start_date <= d <= end_date
                               and (not ipo or d >= ipo) and (not out or d < out)]
-            if sec is not None and sec[1] == "D":
+            if sec is not None and sec[1] == "D" and not out:
                 eligible_dates = []
             missing = [d for d in eligible_dates if d not in dates]
             gaps = _merge_date_windows(missing) if missing else []
@@ -884,11 +877,11 @@ class Storage:
             if sec is not None:
                 status_field = sec[1] or ""
                 ipo, out = sec[2] or "", sec[3] or ""
-                if out and out < start_date:
+                if out and out <= start_date:
                     state, reason = "excluded", f"delisted before {start_date}"
                 elif ipo and ipo > end_date:
                     state, reason = "excluded", f"not listed until {ipo}"
-                elif status_field == "D":
+                elif status_field == "D" and not out:
                     state, reason = "excluded", "delisted (status D)"
                 elif dates:
                     state, reason = "effective", ""
@@ -958,7 +951,7 @@ class Storage:
         return {"dataset": row[0], "last_updated": row[1], "detail": row[2]} if row else None
 
     # ---------- download budget (fetcher only; MCP keeps using usage table) ----------
-    # A-01: 预算计数实现已上移至类首部（按 Asia/Shanghai 业务日，含保守旧键读取）。
+    # A-01: 预算计数实现已上移至类首部（按 Asia/Shanghai 业务日，旧 UTC 键仅供历史对账）。
 
     # ---------- download jobs (A-03: 可重查任务状态机) ----------
 
@@ -1235,6 +1228,21 @@ class Storage:
                  type, status, asset_type, source)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", versions)
 
+    def retire_obsolete_jobs(self, today: str):
+        """Close out-of-scope work without deleting attempts or historical facts."""
+        with self._session() as db:
+            db.execute("""UPDATE download_jobs AS j SET status='excluded', next_retry_at=NULL,
+                error='excluded: outside collection lifetime', updated_at=?
+                WHERE status IN ('waiting_data','retryable_failed','pending')
+                AND dataset IN ('daily_bars','daily_bars_gap','financials')
+                AND EXISTS (SELECT 1 FROM securities s WHERE s.code=substr(j.batch_id,1,9)
+                 AND ((s.out_date<>'' AND s.out_date<=? AND
+                      (j.dataset='daily_bars' OR
+                        (j.dataset='daily_bars_gap' AND substr(j.batch_id,13)>=s.out_date)))
+                   OR (j.dataset='financials' AND length(s.ipo_date)=10
+                       AND substr(j.batch_id,11,4)<substr(s.ipo_date,1,4))))""",
+                (self.clock.now_utc().isoformat(), today))
+
     def get_securities(self) -> list[dict[str, Any]]:
         with self._session() as db:
             rows = db.execute(
@@ -1305,6 +1313,12 @@ class Storage:
         with self._session() as db:
             db.executemany("""INSERT OR REPLACE INTO trade_calendar(calendar_date, is_trading_day)
                 VALUES (?, ?)""", values)
+
+    def trading_days(self, start: str, end: str) -> list[str]:
+        with self._session() as db:
+            return [r[0] for r in db.execute(
+                "SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 "
+                "AND calendar_date BETWEEN ? AND ? ORDER BY calendar_date", (start, end))]
 
     def latest_trade_date(self, on_or_before: str) -> str | None:
         with self._session() as db:

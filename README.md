@@ -6,7 +6,15 @@
 MCP 客户端须在每个请求上发送 `Authorization: Bearer <token>`，控制台在右上角输入同一令牌。
 缺少或错误的凭据返回 401，服务端未配置令牌返回 503。
 仅 API 在显式设置 `BAOSTOCK_HTTP_DEV_MODE=true` 且请求来自本机回环地址时允许免令牌。
-`/healthz` 检查本地数据库与任务服务，`/readyz` 表示本地查询可服务，均单独报告上游状态。
+`/healthz` 和 `/readyz` 仅返回本地存活、就绪状态。上游详情通过鉴权后的 `/api/dashboard/status` 或 `gateway_status` 查看。
+
+## 运行与研究口径
+
+- Compose 默认仅在 127.0.0.1 发布 8002。反代通过 NAS 内网访问时，将 `BAOSTOCK_BIND_IP` 配置为对应的内网 IP。将项目目录权限限制为 0750，令牌文件限制为 0600。
+- 请求总量和后台额度按上海自然日独立计算。若旧部署出现跨日结转，先进行 SQLite 一致性备份，暂停单一写入服务，在挂载同一数据卷的维护容器中运行 `python scripts/reconcile_usage.py`。核对预览后加 `--apply` 仅校正当天。脚本逐项比对审计序号、来源和昨日结转，不连续时停止，旧值写入 dataset_meta。
+- 沪深 300 快照每天同步证券基本资料，同时保留外部导入池和历史记录。退市后的缺口不再采集。基本资料支持上市 L/1、退市 D/0、空值不筛选。
+- 日线覆盖按交易日历核对。最新行情包含目标交易日、实际日期、停牌与过期标志。严格时点筛选的截止时间为信号日上海时间当天结束，次日凌晨首次观察的版本不可回填到当日。日期型公告仍从下一交易日可用。
+- 单次和组合回测支持 `preflight=true`。预检会进行筛选，保留选股快照，列出选股缺口、候选成交日缺少的开盘价和后复权涨跌停价，不生成回测净值。控制台可以下载待补价格清单。候选窗口包含重试日期，实际成交仍受订单及停牌状态影响。
 
 `GET /api/stocks`、`GET /api/stocks/{code}/daily`、`GET /api/stocks/{code}/financials`
 `GET /api/stocks/{code}/chip-distribution?date=YYYY-MM-DD` 按需从 SQLite 估算当日筹码，返回观察日价格口径下的 100 档分布、筹码峰和中央 70% 区间。需要至少 60 条有效交易日，从 2018 年起读取历史，使用同日后复权与不复权收盘价换算价位；输出为模型估算。`GET /api/stocks/{code}/macd-input` 返回精简的后复权收盘价序列，供前端计算日线 MACD。
@@ -24,7 +32,7 @@ schema v7–v9 增加研究任务与结果、行情旧版本及财务首次观�
 
 面向 NAS/Docker 的 BaoStock 数据服务：以 Streamable HTTP 提供 MCP 工具，后台线程把股票数据分批次下载到本地 SQLite 形成持久缓存，MCP 读取优先命中本地、不重复消耗 BaoStock 配额。
 
-外部 MCP 请求可以并发到达，但 BaoStock 访问始终由**同一个 Python 进程内的单 worker、单连接、串行队列**执行（BaoStock 官方限制：非线程安全，多会话直连有封号风险）。
+外部 MCP 请求可以并发到达，但 BaoStock 访问始终由**同一个串行队列和一个独立 SDK 进程内的单连接**执行（BaoStock 官方限制：非线程安全，多会话直连有封号风险）。
 
 ## 整体架构
 
@@ -63,7 +71,7 @@ schema v7–v9 增加研究任务与结果、行情旧版本及财务首次观�
 `gateway.jobs` 使用有界 `queue.PriorityQueue`：默认 MCP/dashboard/maintenance 请求优先于后台 fetcher；后台请求等待超过 60 秒后，每处理 10 个前台请求会放行一个后台请求，避免持续前台流量让回填永久饥饿。同优先级按入队顺序 FIFO。
 
 - fetcher 每个请求标记 `priority=1`（`_bounded_call` / `daily_bars` 透传）。
-- worker 完成当前请求后优先处理前台请求，再继续 fetcher；排队超过请求期限的任务会跳过。调用方执行中超时只停止等待，不能取消 BaoStock SDK 内部调用；worker 看门狗继续负责卡死恢复。
+- worker 完成当前请求后优先处理前台请求，再继续 fetcher；排队超过请求期限的任务会跳过。调用方超时后停止等待，SDK 通信另设超时并独立回收子进程。
 - 每个远端尝试（含失败、重试、登录及连接验证）在发起前原子计入总预算；后台调用另受独立比例上限约束。缓存命中不扣预算。请求审计包含 `origin`、`request_id`、状态与失败类型，JSONL 达到配置大小后按时间戳轮转。
 - 生产实测：财务回填进行中查询 2013 年历史日线（需拉 BaoStock）耗时 4.3s 返回；同场景优化前排队 218s 未完成。
 
@@ -139,18 +147,16 @@ BaoStock 免费长连接在服务端空闲超时或波动时会静默断开。�
 
 ## Worker 心跳看门狗（v0.10.x+）
 
-gateway 单 worker 在 BaoStock 半开连接下可能卡进 `rs.next()` 用户态死循环：
-数据零进展、CPU 空转、queue 中 Job 全部排队，而进程表面仍存活（healthcheck 只探 TCP 端口）。
-内置"心跳自愈 + 查询级防护"双层兜底：
+BaoStock SDK 在独立子进程中串行执行。主服务保留 SQLite、预算、队列、HTTP 和回测任务。默认 SDK 通信超时 60 秒，由前台期限的一半、看门狗阈值和 90 秒三者取小，最低 1 秒。超时后回收子进程，通过原有重连逻辑恢复。
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `BAOSTOCK_WATCHDOG_ENABLED` | `true` | worker 心跳看门狗总开关 |
-| `BAOSTOCK_WATCHDOG_TIMEOUT_SECONDS` | `300` | 心跳停滞超过该秒数即终止进程，由容器 `restart` 策略自动拉起 |
+| `BAOSTOCK_WATCHDOG_TIMEOUT_SECONDS` | `300` | 心跳停滞超时后回收 SDK 子进程 |
 | `BAOSTOCK_WATCHDOG_CHECK_INTERVAL_SECONDS` | `15` | 看门狗检查间隔（最小 5s） |
 | `BAOSTOCK_MAX_RESULT_ROWS` | `50000` | 单次查询结果集行数上限，防 `rs.next()` 无限累积 |
 
-正常查询（含大数据量遍历）会持续刷新心跳，不会被误杀。
+大批量查询受超时与行数上限约束，超限时应减小查询范围。
 
 ## 已修复的 Bug（实测驱动）
 
@@ -158,7 +164,7 @@ gateway 单 worker 在 BaoStock 半开连接下可能卡进 `rs.next()` 用户�
 |---|---|---|---|
 | 1 | 日线回填完成后财务阶段永不启动，fetcher 空转 `idle` | `_step_once` 中 `_need_daily_backfill()` 恒真，`return _fetch_daily_batch()` 在日线无活时短路返回，后续财务判断被跳过 | 轮询类任务（日线/财务/分红/复权）逐个尝试、有活即 True；配套回归测试 |
 | 2 | 财务回填对未发布季度（如当年 Q4）**反复查询同一 (code,year,quarter)** 形成死循环 | 空报告期不写 financials 行，`financial_exists` 永不命中；job 虽标 done 但跳过判断不查 job | 跳过判断同时检查 `download_jobs` 状态（已 done 即跳过）；配套回归测试 |
-| 3 | gateway worker 卡进 `while rs.next()` 用户态死循环：CPU 100% 空转、数据零写入、MCP/fetcher 全部排队 | baostock 半开连接下 `rs.next()` 永不返回 False；结果集读取无行数/超时保护 | 行数上限 + 遍历超时双保险 + worker 心跳看门狗（心跳停滞自动重启容器）；配套回归测试 |
+| 3 | gateway worker 卡进 `while rs.next()` 用户态死循环：CPU 100% 空转、数据零写入、MCP/fetcher 全部排队 | baostock 半开连接下 `rs.next()` 永不返回 False；结果集读取无行数/超时保护 | 行数上限 + 遍历超时双保险 + worker 心跳看门狗（心跳停滞回收 SDK 子进程）；配套回归测试 |
 | 3 | `get_daily_pending_codes` 漏掉待补股票 | `LEFT JOIN download_jobs` 无匹配时 `NOT (...)` 求值为 NULL 被 WHERE 过滤（SQL 三值逻辑） | 加 `j.batch_id IS NULL OR` 显式放行 |
 | 4 | fetcher 与 MCP 工具调用 `query_stock_basic` 报参数错误 | 真实签名是 `(code, code_name)`，**无 `status` 参数** | 按真实签名修复调用 |
 | 5 | 财务配置启用 `operation`/`dupont` 时被拒 | `SUPPORTED_METHODS` 缺这两个 dataset | 补入 |
@@ -252,7 +258,7 @@ get_market_coverage()
 - **A-01 统一时间与日历推进**：业务日/每日预算按 `Asia/Shanghai` 划日，审计时间保存 UTC；
   日历按覆盖终点触发补齐（可配置预拉窗口 `BAOSTOCK_CALENDAR_PRELOOK_DAYS`）；
   日线当日检查默认从上海时间 18:00 开始（`BAOSTOCK_DAILY_CHECK_TIME` 可配置，仅表示开始尝试）；
-  盘前以最近已结束交易日为目标；切换预算日口径期间按新旧计数中较保守的已用量限制请求，不重置额度。
+  盘前以最近已结束交易日为目标；每日额度只读取当前上海日期的计数。
 - **A-02 日线覆盖、字段与强制刷新**：`preclose/tradestatus/isST/peTTM/pbMRQ/psTTM/pcfNcfTTM`
   提升为可查询列（schema v2 迁移）；窄字段请求不覆盖旧值（字段级合并）；覆盖检查识别头部/中间/尾部
   缺口并合并为连续请求窗口；`get_stock_daily_bars(force_refresh=True)` 同时绕过参数缓存与事实表短路；

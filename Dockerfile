@@ -6,7 +6,7 @@ RUN npm ci --no-audit --no-fund
 COPY dashboard/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+FROM python:3.12-slim AS runtime-deps
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -18,7 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt requirements.lock* ./
 # 优先使用精确锁定文件（ENV-01：固定已验证依赖版本），缺失时退回范围约束。
-RUN if [ -f requirements.lock ]; then \
+RUN pip install --no-cache-dir --upgrade pip==26.3.1 && if [ -f requirements.lock ]; then \
         http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" \
         HTTP_PROXY="${HTTP_PROXY}" HTTPS_PROXY="${HTTPS_PROXY}" NO_PROXY="${NO_PROXY}" \
         pip install --no-cache-dir -r requirements.lock; \
@@ -28,9 +28,11 @@ RUN if [ -f requirements.lock ]; then \
         pip install --no-cache-dir -r requirements.txt; \
     fi
 
+FROM runtime-deps AS runtime
 COPY baostock_runner ./baostock_runner
 COPY --from=dashboard-builder /app/dashboard/dist ./baostock_runner/dashboard_dist
 COPY README.md .
+COPY scripts/reconcile_usage.py ./scripts/
 
 RUN useradd --create-home --uid 10001 runner \
     && mkdir -p /data \

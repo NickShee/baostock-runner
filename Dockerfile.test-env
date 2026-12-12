@@ -9,11 +9,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 # 优先使用精确锁定文件；缺失时退回 requirements.txt 范围约束
 COPY requirements.txt requirements.lock* ./
-RUN if [ -f requirements.lock ]; then \
+RUN pip install --no-cache-dir --upgrade pip==26.3.1 && if [ -f requirements.lock ]; then \
       pip install --no-cache-dir -r requirements.lock; \
     else \
       pip install --no-cache-dir -r requirements.txt; \
     fi
 COPY baostock_runner ./baostock_runner
 COPY tests ./tests
+COPY scripts/import_index_pool.py scripts/reconcile_usage.py ./scripts/
+COPY snapshots/index-pool-2026-11-17.json ./snapshots/
+ENV BAOSTOCK_OFFLINE=true
 CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]

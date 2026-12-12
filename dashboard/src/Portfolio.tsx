@@ -8,7 +8,10 @@ import './portfolio.css'
 
 type Api = (path: string, options?: RequestInit) => Promise<any>
 type Input = Config & { boundaries_csv?: string }
-type Job = { kind: string; status: string; request: Input; result?: { run_id: string }
+type Gap = { date: string; code: string }
+type Check = { preflight: true; signals: number; missing_limits: Gap[]; missing_open: Gap[]
+  screen_gap_count: number; screen_gaps: Gap[]; no_execution_day: boolean }
+type Job = { kind: string; status: string; request: Input; result?: { run_id: string } | Check
   error?: string; progress?: { phase: string; week?: number; total: number; date?: string } }
 const jobKey = 'baostock.weekly.job'
 const marketDate = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
@@ -35,6 +38,7 @@ export function Portfolio({ api, latest, seed }: { api: Api; latest?: string; se
   const [busy, setBusy] = useState(Boolean(jobId))
   const [progress, setProgress] = useState('')
   const [error, setError] = useState('')
+  const [check, setCheck] = useState<Check>()
   const [result, setResult] = useState<Result>()
   const [editing, setEditing] = useState(true)
   const [exporting, setExporting] = useState(false)
@@ -63,6 +67,9 @@ export function Portfolio({ api, latest, seed }: { api: Api; latest?: string; se
           setError(job.error || '任务失败'); setBusy(false); setProgress(''); return
         }
         if (job.status === 'succeeded' && job.result) {
+          if ('preflight' in job.result) {
+            setCheck(job.result); setBusy(false); setProgress(''); setError(''); return
+          }
           const report: Result = await api('/api/research/portfolios/' + job.result.run_id, { signal: controller.signal })
           if (controller.signal.aborted) return
           setResult(report); setEditing(false); setBusy(false); setProgress(''); setError(''); return
@@ -84,14 +91,15 @@ export function Portfolio({ api, latest, seed }: { api: Api; latest?: string; se
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
   }, [jobId, api])
-  async function submit() {
+  async function submit(preflight = false) {
     if (submitting.current || busy || reading || uploadError) return
     setError('')
     const list = fixed ? [...new Set(codes.toLowerCase().trim().split(/[\s,，、]+/).filter(Boolean))] : null
     if (list && (!list.length || list.some(c => !/^(sh|sz|bj)\.\d{6}$/.test(c)))) { setError('请输入带交易所前缀的证券代码。'); return }
     if (config.start_date >= config.end_date) { setError('结束日期必须晚于开始日期。'); return }
-    const body = JSON.stringify({ ...config, rule:config.rule || baseline, codes: list, boundaries_csv: csv })
+    const body = JSON.stringify({ ...config, preflight, rule:config.rule || baseline, codes: list, boundaries_csv: csv })
     if (new Blob([body]).size > 1048576) { setError('请求超过 1 MiB，请仅保留本次区间和股票池所需的 CSV 行。'); return }
+    setCheck(undefined)
     submitting.current = true; touched.current = true; setBusy(true); setProgress('正在提交回测…')
     try {
       const job = await api('/api/research/portfolios', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
@@ -127,7 +135,7 @@ export function Portfolio({ api, latest, seed }: { api: Api; latest?: string; se
       <button type="button" onClick={() => setEditing(!editing)}>{editing ? '收起参数' : '调整参数再跑'}</button>
       <button type="button" onClick={download} disabled={exporting}>{exporting ? '正在导出…' : '导出 JSON'}</button></div>}</div>
     {confirmed && <p className="run-summary">{confirmed.rule?.name || baseline.name} · {confirmed.codes ? '固定池 ' + confirmed.codes.length + ' 只' : '历史沪深 300'} · {confirmed.start_date} 至 {confirmed.end_date} · 每周等权，最多 {confirmed.max_selected} 只 · 初始 {number(confirmed.initial_cash)} 元 · {explain(result!.signal_quality)} · 涨跌停价来源：{confirmed.boundary_source || '未导入'}</p>}
-    {editing && <form onSubmit={e => { e.preventDefault(); void submit() }}><fieldset disabled={busy}>
+    {editing && <form onInput={() => setCheck(undefined)} onSubmit={e => { e.preventDefault(); void submit() }}><fieldset disabled={busy}>
       <div className="portfolio-fields">
         <label>股票池<select value={fixed ? 'fixed' : 'hs300'} onChange={e => {
           touched.current = true
@@ -161,6 +169,14 @@ export function Portfolio({ api, latest, seed }: { api: Api; latest?: string; se
       </div>
       <p className="muted">请使用与后复权开盘价相同口径的涨跌停价。缺少对应价格的订单会记录为未成交。</p>
       {uploadError && <p className="notice" role="alert">{uploadError}</p>}
+      <button type="button" disabled={busy || reading || !!uploadError} onClick={() => void submit(true)}>预检回测数据</button>
+      {check && <div className="notice" role="status">
+        {check.signals} 周信号 · 选股缺口 {check.screen_gap_count} · 缺开盘价 {check.missing_open.length} · 缺涨跌停价 {check.missing_limits.length}
+        <p>预检覆盖目标与上周入选证券的三日候选成交窗口，含可能无需成交的日期。请按后复权口径补齐价格。</p>
+        {check.missing_limits.length > 0 && <a download="后复权涨跌停缺口.csv" href={'data:text/csv;charset=utf-8,' +
+          encodeURIComponent('date,code,up,down\n' + check.missing_limits.map(g => g.date + ',' + g.code + ',,').join('\n'))}>下载待补价格清单</a>}
+        {[...check.screen_gaps, ...check.missing_open, ...check.missing_limits].slice(0, 10).map(g => <div>{g.date} · {g.code}</div>)}
+      </div>}
       <button className="primary" type="submit" disabled={busy || reading || !!uploadError}>{busy ? '任务运行中…' : '运行回测'}</button>
     </fieldset></form>}
     {progress && <p role="status" className="notice">{progress} {jobId && <small>任务 {jobId}</small>}</p>}

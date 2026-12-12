@@ -4,7 +4,7 @@
 不访问生产数据库、不依赖真实当前日期/未来年份数据。
 验收点：
 - 预算计数按上海业务日划日（UTC 深夜时上海已跨天）。
-- 切换期间新旧预算键并存时按较保守的已用量限制请求，不重置额度。
+- 旧 UTC 日期计数不再传播到下一个业务日。
 - 日历按覆盖终点触发补齐，不依赖 meta 月份判断。
 - 日线目标交易日：盘前（早于检查时间）以最近已结束交易日为目标；
   盘后（不早于检查时间）且今天是交易日时目标为今天；检查时间可配置。
@@ -57,8 +57,8 @@ class BusinessDayBudgetTest(unittest.TestCase):
             # 审计时间保存 UTC
             self.assertEqual(storage.clock.now_utc().isoformat(), "2026-09-24T16:30:00+00:00")
 
-    def test_conservative_usage_takes_max_of_old_and_new_keys(self):
-        """切换期间旧 UTC 键与新上海键并存时，保守计数取较大值，不重置额度。"""
+    def test_yesterday_never_carries_into_today(self):
+        """历史计数保留供对账，不能污染当天。"""
         # UTC 2026-09-24 16:30 = 上海 2026-09-25 00:30（两键不同日，切换期并存）
         now = _shanghai_now("2026-09-24T16:30:00+00:00")
         clock = Clock(now_fn=lambda: now)
@@ -72,10 +72,12 @@ class BusinessDayBudgetTest(unittest.TestCase):
             storage.increment_usage()
             storage.increment_usage()
             storage.increment_download_usage()
-            # 上海键 = 2（usage）/ 1（download_usage）；UTC 旧键 = 7 / 5 → 保守取大
+            # 上海键 = 2（usage）/ 1（download_usage）；UTC 旧键 = 7 / 5
             self.assertEqual(storage.usage_today(), 2)
-            self.assertEqual(storage.usage_today_conservative(), 7)
-            self.assertEqual(storage.download_usage_today_conservative(), 5)
+            self.assertEqual(storage.usage_today_conservative(), 2)
+            self.assertEqual(storage.download_usage_today_conservative(), 1)
+            self.assertEqual(storage.reserve_request("fetcher", 10, 8), (3, 2))
+            self.assertEqual(storage.usage_today_legacy_utc(), 7)
 
 
 class CalendarAdvanceTest(unittest.TestCase):

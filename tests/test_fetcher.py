@@ -43,6 +43,7 @@ def _ready_storage(storage, fetcher):
     try:
         storage.put_securities([{"code": "sh.600000", "name": "浦发", "status": "1"}])
         storage.set_meta("stock_industry", detail="ready")
+        storage.set_meta("securities", detail=f"asof={fetcher.business_today}")
         for index in ("hs300", "sz50", "zz500"):
             storage.put_index_constituents(index, fetcher.business_today, [{"code": "sh.600000"}])
         today = fetcher.business_today

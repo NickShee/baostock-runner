@@ -199,6 +199,9 @@ class Fetcher:
             return self._fetch_industry()
         if self._fetch_index():
             return True
+        meta = self.storage.get_meta("securities")
+        if self.settings.fetch_universe == "hs300" and (not meta or f"asof={self.business_today}" not in (meta["detail"] or "")):
+            return self._fetch_universe_init()
         # C-02: daily_batch 模式优先做每日主采集；无活后回落到逐股缺口/历史路径。
         if self.settings.fetch_mode == "daily_batch":
             if self._fetch_daily_batch_mode():
@@ -226,20 +229,28 @@ class Fetcher:
         today = self.business_today
         codes = self.storage.get_index_codes("hs300", today) or self._download_index_codes("hs300", today)
         basic_res = self._bounded_call("query_stock_basic", {"code": "", "code_name": ""})
-        basic_by_code = {r["code"]: r for r in basic_res["data"]}
+        basic_by_code = {r["code"]: r for r in basic_res["data"] if r.get("code")}
+        if not codes or not basic_by_code:
+            raise RuntimeError("empty securities master or HS300 snapshot")
+        existing = {r["code"]: r for r in self.storage.get_securities()}
         rows = []
-        for code in codes:
-            b = basic_by_code.get(code, {})
-            rows.append({
-                "code": code,
-                "name": b.get("code_name", ""),
-                "trade_status": "",
-                "ipo_date": b.get("ipoDate", ""),
-                "out_date": b.get("outDate", ""),
-                "type": b.get("type", ""),
-                "status": b.get("status", ""),
-            })
+        # Keep explicitly imported securities and former constituents for research.
+        for code in sorted(set(codes) | existing.keys()):
+            b = basic_by_code.get(code)
+            old = existing.get(code, {})
+            if not b and old:
+                continue
+            b = b or {}
+            row = dict(old, code=code)
+            for key, upstream in (("name", "code_name"), ("ipo_date", "ipoDate"),
+                                  ("out_date", "outDate"), ("type", "type"), ("status", "status")):
+                row[key] = b.get(upstream) or old.get(key) or ""
+            if row["out_date"] and row["out_date"] <= today:
+                row["status"] = "0"
+            if row != old:
+                rows.append(row)
         self.storage.put_securities(rows)
+        self.storage.retire_obsolete_jobs(today)
         self.storage.set_meta("securities", detail=f"hs300 count={len(rows)} asof={today}")
         self._set_state(current=f"init done: securities={len(rows)}", done=len(rows), total=len(rows))
         return True
@@ -752,7 +763,7 @@ class Fetcher:
 
         - succeeded：按修订检查周期（近两季度每天/其余 30 天）判断是否到期重查。
         - waiting_data：next_retry_at 到期（空财报 24h 后重查）。
-        - retryable_failed/pending/无记录：执行。
+        - retryable_failed 按 next_retry_at 重试，pending 或无记录立即执行。
         - permanent_failed：不再执行（需人工处置）。
         """
         job_id = f"{code}|{year}Q{quarter}|{ds}"
@@ -765,8 +776,7 @@ class Fetcher:
             if not fetched:
                 return True, "succeeded but no fact row (recheck)"
             ended_year, ended_q = self._current_ended_quarter()
-            recent = (year, quarter) >= (ended_year - 0, ended_q - 1) and \
-                     (year, quarter) <= (ended_year, ended_q)
+            recent = 0 <= (ended_year - year) * 4 + ended_q - quarter < 2
             # 近两个已结束季度每天检查，其余 30 天检查
             days = self.settings.financial_revision_check_days if recent else \
                 self.settings.financial_revision_check_days_full
@@ -776,11 +786,11 @@ class Fetcher:
             if fetched_dt.timestamp() < threshold:
                 return True, f"revision check due (>{days}d)"
             return False, "revision check not due"
-        if status == self.storage.JOB_WAITING_DATA:
+        if status in {self.storage.JOB_WAITING_DATA, self.storage.JOB_RETRYABLE_FAILED}:
             row = self.storage._job_row("financials", job_id)
             if row and row["next_retry_at"] and row["next_retry_at"] > now_iso:
-                return False, "waiting_data not due"
-            return True, "waiting_data retry due"
+                return False, f"{status} not due"
+            return True, f"{status} retry due"
         return True, f"status={status or 'none'}"
 
     def _fetch_financial_batch(self) -> bool:
@@ -789,10 +799,14 @@ class Fetcher:
             return False
         datasets = [x.strip() for x in self.settings.fetch_financial_datasets.split(",") if x.strip()] or ["profit"]
         current_year = self.clock.business_date().year
+        listed = {row["code"]: row["ipo_date"] for row in self.storage.get_securities()
+                  if len(row.get("ipo_date") or "") == 10}
         for code in codes:
             if self.budget_left() <= 0:
                 raise BudgetExhausted()
             for year in range(current_year, self.settings.fetch_financial_start_year - 1, -1):
+                if listed.get(code) and str(year) < listed[code][:4]:
+                    continue
                 for quarter in (4, 3, 2, 1):
                     if self._is_future_quarter(year, quarter):
                         continue  # 未来未结束季度不入队

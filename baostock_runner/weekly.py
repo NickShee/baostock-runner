@@ -36,7 +36,7 @@ def price_limits(contents):
 
 def run_weekly(backtest, progress, start_date, end_date, codes=None, max_selected=None,
                mode="revised_history", initial_cash=1_000_000, fee_bps=10, slippage_bps=5,
-               boundaries_csv="", boundary_source="", rule=None):
+               boundaries_csv="", boundary_source="", rule=None, preflight=False):
     if max_selected is None:
         max_selected = rule.get("max_selected", 10) if isinstance(rule, dict) else 10
     if rule is not None:
@@ -89,5 +89,7 @@ def run_weekly(backtest, progress, start_date, end_date, codes=None, max_selecte
     if rule:
         config["rule"] = rule
     result = backtest.simulate([week["screen_id"] for week in weeks], end_date, initial_cash, fee_bps,
-                               slippage_bps, 3, limits, None, portfolio={"config": config, "weeks": weeks})
+                               slippage_bps, 3, limits, None, portfolio={"config": config, "weeks": weeks}, preflight=preflight)
+    if preflight:
+        return result
     return {"run_id": result["run_id"]}

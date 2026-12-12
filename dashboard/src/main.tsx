@@ -105,6 +105,7 @@ function App() {
   const [seed,setSeed] = useState<ScreenSeed>()
   const [count,setCount] = useState(10)
   const [screen, setScreen] = useState<AnyRecord | null>(null)
+  const [checkResult, setCheckResult] = useState<AnyRecord | null>(null)
   const [backtest, setBacktest] = useState<AnyRecord | null>(null)
   const [backtestEnd, setBacktestEnd] = useState(new Date().toISOString().slice(0, 10))
   const [limitsFile, setLimitsFile] = useState<File>()
@@ -245,11 +246,13 @@ function App() {
     }
     throw new Error('任务仍在运行，请稍后通过任务编号查看')
   }
-  const runBacktest = async () => {
+  async function runBacktest(preflight = false) {
     if (!screen) return
     try {
       setMessage('回测任务运行中…')
-      const result = await runJob('/api/research/backtests', { screen_run_ids: [screen.run_id], end_date: backtestEnd, boundaries_csv: await limitsFile?.text() || '' })
+      const result = await runJob('/api/research/backtests', { preflight, screen_run_ids: [screen.run_id], end_date: backtestEnd, boundaries_csv: await limitsFile?.text() || '' })
+      setCheckResult(preflight ? result : null)
+      if (preflight) { setMessage("回测预检完成"); return }
       setBacktest(result); setMessage(`回测完成：${result.run_id}`)
     } catch (error) { setMessage((error as Error).message) }
   }
@@ -326,7 +329,12 @@ function App() {
         <label>结束日期 <input type="date" value={backtestEnd} onInput={e => setBacktestEnd(e.currentTarget.value)} /></label>
         <label>涨跌停价 CSV <input type="file" accept=".csv" onChange={e => setLimitsFile(e.currentTarget.files?.[0])} /></label>
         <a href={csvTemplate} download="后复权涨跌停价模板.csv">下载 CSV 模板</a>
-        <button onClick={runBacktest}>运行单次回测</button>
+        <button onClick={() => runBacktest(true)}>预检数据</button>
+        <button onClick={() => runBacktest()}>运行单次回测</button>
+        {checkResult && <p>上次预检 · 选股缺口 {checkResult.screen_gap_count} · 缺开盘价 {checkResult.missing_open.length} · 缺涨跌停价 {checkResult.missing_limits.length}
+          {checkResult.no_execution_day && ' · 区间内没有成交日'}
+          {checkResult.missing_limits.length > 0 && <a download="后复权涨跌停缺口.csv" href={'data:text/csv;charset=utf-8,' +
+            encodeURIComponent('date,code,up,down\n' + checkResult.missing_limits.map((g: AnyRecord) => g.date + ',' + g.code + ',,').join('\n'))}>下载后复权待补清单</a>}</p>}
       </details>}
       {backtest && <><p>质量 {backtest.quality} · 原因 {backtest.quality_reasons?.join(', ') || '--'} · 模型 {backtest.model} · 费用 {backtest.assumptions?.fee_bps}bp · 滑点 {backtest.assumptions?.slippage_bps}bp · 累计收益 {formatNumber(backtest.metrics?.cumulative_return)}</p><button onClick={() => download('backtest', backtest.run_id)}>导出回测 JSON</button><div className="table-wrap"><table><thead><tr><th>日期</th><th>净值</th><th>现金</th><th>原因</th></tr></thead><tbody>{backtest.daily?.map((r: AnyRecord) => <tr key={r.date}><td>{r.date}</td><td>{formatNumber(r.nav)}</td><td>{formatNumber(r.cash)}</td><td>{r.reasons?.map((x: AnyRecord) => `${x.code}: ${x.reason}`).join(', ') || '--'}</td></tr>)}</tbody></table></div></>}
     </section>

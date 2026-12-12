@@ -10,7 +10,7 @@ services:
     container_name: baostock-runner
     restart: unless-stopped
     ports:
-      - "8002:8000"
+      - "${BAOSTOCK_BIND_IP:-127.0.0.1}:8002:8000"
     volumes:
       - ${BAOSTOCK_HOST_DATA_DIR}:/data
     networks:

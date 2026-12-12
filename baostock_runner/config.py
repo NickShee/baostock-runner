@@ -118,9 +118,7 @@ class Settings:
     # 批量接口单日行数阈值：超过视为可能截断，不标记整日完成（隔离验证默认宽松）。
     daily_batch_min_rows: int = _int("BAOSTOCK_DAILY_BATCH_MIN_ROWS", 500)
     # --- worker heartbeat / watchdog ---
-    # gateway worker 心跳看门狗：worker 卡死（如 baostock rs.next() 在半开连接下死循环）
-    # 且心跳停滞超过阈值时，主动终止进程，由容器 restart 策略自动拉起。
-    # 正常查询（含大数据量遍历）会持续刷新心跳，不会误杀。
+    # 超时只回收独立的 BaoStock SDK 子进程，保留本地读服务。
     watchdog_enabled: bool = os.getenv("BAOSTOCK_WATCHDOG_ENABLED", "true").lower() == "true"
     watchdog_timeout_seconds: int = _int("BAOSTOCK_WATCHDOG_TIMEOUT_SECONDS", 300)
     watchdog_check_interval_seconds: int = _int("BAOSTOCK_WATCHDOG_CHECK_INTERVAL_SECONDS", 15)

@@ -44,6 +44,17 @@ class Clock:
         return self.now_utc().date()
 
 
+def shanghai_day(stamp: str | None) -> str | None:
+    """Only timezone-aware evidence can establish the Shanghai observation day."""
+    try:
+        observed = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+    if observed.tzinfo is None:
+        return None
+    return observed.astimezone(SHANGHAI_TZ).date().isoformat()
+
+
 def parse_check_time(value: str) -> time:
     """解析 'HH:MM' 配置为 time（上海时区），非法时抛 ValueError。"""
     hour, _, minute = value.partition(":")

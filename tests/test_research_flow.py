@@ -54,6 +54,12 @@ class ResearchFlowTests(unittest.TestCase):
                                    boundaries=result['boundaries'], price_snapshot=result['price_snapshot'])
         self.assertEqual(replay['fills'], result['fills'])
 
+    def test_preflight_returns_missing_execution_limits_without_backtest(self):
+        check = run_weekly(self.backtest, lambda p: None, "2026-09-25", "2026-09-29",
+                           codes=[self.code], preflight=True)
+        self.assertEqual([r["date"] for r in check["missing_limits"]], ["2026-09-28", "2026-09-29"])
+        self.assertEqual(self.storage.count_rows("backtest_run"), 0)
+
     def test_strict_history_rejects_fixed_universe(self):
         with self.assertRaisesRegex(ValueError, 'insufficient historical universe'):
             self.research.screen('2026-09-25', mode='point_in_time', codes=[self.code])

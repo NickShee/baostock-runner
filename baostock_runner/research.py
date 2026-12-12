@@ -8,6 +8,7 @@ import statistics
 import uuid
 from typing import Any
 
+from .timeutil import shanghai_day
 from .query import valid_code, valid_date
 from .rule_screens import evaluate_pool, legacy_evidence
 from .screen_rules import compile_rule
@@ -57,6 +58,7 @@ class ResearchService:
             with self.storage._session() as db:
                 previous = db.execute("""SELECT snapshot_id FROM universe_snapshots
                     WHERE asof_date=? AND source='hs300' AND quality='point_in_time'
+                    AND datetime(observed_at, '+8 hours') < datetime(asof_date, '+1 day')
                     ORDER BY observed_at LIMIT 1""", (asof_date,)).fetchone()
                 if previous:
                     return self.get_universe(previous[0])
@@ -67,7 +69,7 @@ class ResearchService:
                 raise ValueError("historical hs300 snapshot unavailable; provide an explicit fixed universe")
             selected = [r[0] for r in rows]
             observed = max(r[1] for r in rows)
-            quality = "point_in_time" if snapshot_date == asof_date and observed[:10] <= asof_date else "revised_history"
+            quality = "point_in_time" if snapshot_date == asof_date and (shanghai_day(observed) or "unknown") <= asof_date else "revised_history"
         else:
             raise ValueError("unsupported universe source")
         snapshot_id = uuid.uuid4().hex
@@ -106,10 +108,10 @@ class ResearchService:
                 except (ValueError, TypeError):
                     available = None
             else:
-                available = fetched[:10]
+                available = shanghai_day(fetched)
             if not available or available > asof_date:
                 continue
-            if mode == "point_in_time" and fetched[:10] > asof_date:
+            if mode == "point_in_time" and (shanghai_day(fetched) or "unknown") > asof_date:
                 continue
             return {"year": year, "quarter": quarter, "data": data, "fetched_at": fetched,
                     "announced": announced, "available": available}, None
@@ -137,6 +139,8 @@ class ResearchService:
             universe = self.universe(asof_date, codes)
         if mode == "point_in_time" and universe["quality"] != "point_in_time":
             raise ValueError("insufficient historical universe evidence for point_in_time")
+        if mode == "point_in_time" and (shanghai_day(universe["observed_at"]) or "unknown") > asof_date:
+            raise ValueError("universe first observed after signal date")
         baseline = definition is None or definition.baseline
         if baseline:
             results, inputs = self._baseline_rows(universe["codes"], asof_date, mode)

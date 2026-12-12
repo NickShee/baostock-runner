@@ -57,6 +57,8 @@ def get_stock_daily_bars(code: str, start_date: str, end_date: str,
         "frequency": "d", "adjustflag": adjustflag,
     }, force_refresh=force_refresh)
     result["metadata"] = queries.daily(code, start_date, end_date, adjust, fields)["metadata"]
+    if result.get("stale"):
+        result["metadata"]["stale"] = True
     return result
 
 
@@ -86,8 +88,8 @@ def get_stock_basic(code: str = "", status: str = "L", fields: str = "code,code_
     """Get stock master data. Leave code empty to query the market list."""
     if code and not re.fullmatch(r"(?:sh|sz|bj)\.\d{6}", code):
         raise ValueError("code must look like sh.600000, sz.000001, or bj.430047")
-    if status not in {"L", "D", "P", ""}:
-        raise ValueError("status must be L, D, P, or empty")
+    if status not in {"L", "D", "1", "0", "P", ""}:
+        raise ValueError("status must be L/1, D/0, P, or empty")
     # ``fields`` is an output projection for the MCP tool.  It is not a
     # parameter accepted by baostock.query_stock_basic().
     requested_fields = [field.strip() for field in fields.split(",") if field.strip()]
@@ -96,9 +98,10 @@ def get_stock_basic(code: str = "", status: str = "L", fields: str = "code,code_
     # baostock.query_stock_basic(code='', code_name='') -- 无 status 参数；
     # status 仅作为 MCP 层的投影过滤条件，透传会触发 TypeError。
     result = gateway.call("query_stock_basic", {"code": code, "code_name": ""})
+    accepted = {"L", "1"} if status in {"L", "1"} else {"D", "0"} if status in {"D", "0"} else {status}
     result["data"] = [
         {field: row.get(field) for field in requested_fields}
-        for row in result.get("data", []) if not status or row.get("status") == status
+        for row in result.get("data", []) if not status or str(row.get("status")) in accepted
     ]
     return _with_meta(result, "securities")
 
