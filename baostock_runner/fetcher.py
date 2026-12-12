@@ -251,8 +251,9 @@ class Fetcher:
                 rows.append(row)
         self.storage.put_securities(rows)
         self.storage.retire_obsolete_jobs(today)
-        self.storage.set_meta("securities", detail=f"hs300 count={len(rows)} asof={today}")
-        self._set_state(current=f"init done: securities={len(rows)}", done=len(rows), total=len(rows))
+        total = self.storage.count_securities()
+        self.storage.set_meta("securities", detail=f"hs300 count={len(set(codes))} pool={total} changed={len(rows)} asof={today}")
+        self._set_state(current=f"securities={total}, changed={len(rows)}", done=total, total=total)
         return True
 
     def _need_calendar(self) -> bool:
@@ -801,7 +802,11 @@ class Fetcher:
         current_year = self.clock.business_date().year
         listed = {row["code"]: row["ipo_date"] for row in self.storage.get_securities()
                   if len(row.get("ipo_date") or "") == 10}
-        for code in codes:
+        # Give new members with no financial jobs a first pass before periodic revisions.
+        with self.storage._session() as db:
+            known = {row[0] for row in db.execute(
+                "SELECT DISTINCT substr(batch_id,1,9) FROM download_jobs WHERE dataset='financials'")}
+        for code in sorted(codes, key=known.__contains__):
             if self.budget_left() <= 0:
                 raise BudgetExhausted()
             for year in range(current_year, self.settings.fetch_financial_start_year - 1, -1):

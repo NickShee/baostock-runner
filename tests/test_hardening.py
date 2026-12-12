@@ -97,6 +97,15 @@ class RegressionTests(unittest.TestCase):
             fetcher._fetch_universe_init()
         self.assertEqual(set(self.s.get_securities_codes()), {"sz.000001", "sz.002294"})
         self.assertEqual(self.s.job_status("daily_bars_gap", key), "excluded")
+        self.assertEqual(self.s.get_meta("securities")["detail"], "hs300 count=1 pool=3 changed=2 asof=2026-12-11")
+        self.assertEqual(fetcher.state["total"], 3)
+
+    def test_first_quarter_rechecks_previous_year_final_quarter(self):
+        self.now = datetime.fromisoformat("2027-04-05T12:00:00+08:00")
+        self.s.put_financials("profit", self.code, 2026, 4, {"roeAvg": 12})
+        self.s.job_upsert("financials", self.code + "|2026Q4|profit", "succeeded")
+        self.now += timedelta(days=2)
+        self.assertTrue(Fetcher(self.g, self.settings)._financial_job_due("profit", self.code, 2026, 4)[0])
 
     def test_failed_finance_honours_retry_time(self):
         self.s.job_upsert("financials", self.code + "|2026Q3|profit", "retryable_failed",
