@@ -9,6 +9,8 @@ import uuid
 from typing import Any
 
 from .query import valid_code, valid_date
+from .rule_screens import evaluate_pool, legacy_evidence
+from .screen_rules import compile_rule
 
 RULE_VERSION = "baseline_v1"
 
@@ -114,13 +116,18 @@ class ResearchService:
         return None, f"{dataset}_unavailable"
 
     def screen(self, asof_date: str, mode: str = "revised_history", codes: list[str] | None = None,
-               universe_snapshot_id: str | None = None, max_selected: int = 10) -> dict:
+               universe_snapshot_id: str | None = None, max_selected: int | None = None, rule=None, compact=False) -> dict:
+        if max_selected is None:
+            max_selected = rule.get("max_selected", 10) if isinstance(rule, dict) else 10
+        definition = compile_rule(dict(rule, max_selected=max_selected)) if isinstance(rule, dict) else None
+        if rule is not None and definition is None:
+            raise ValueError("筛选规则须为对象")
         valid_date(asof_date)
         if not self.storage.is_trading_day(asof_date):
             raise ValueError("asof_date must be a recorded trading day")
         if mode not in {"point_in_time", "revised_history"}:
             raise ValueError("invalid research mode")
-        if not 1 <= max_selected <= 10:
+        if type(max_selected) is not int or not 1 <= max_selected <= 10:
             raise ValueError("max_selected must be between 1 and 10")
         if universe_snapshot_id:
             universe = self.get_universe(universe_snapshot_id)
@@ -130,7 +137,38 @@ class ResearchService:
             universe = self.universe(asof_date, codes)
         if mode == "point_in_time" and universe["quality"] != "point_in_time":
             raise ValueError("insufficient historical universe evidence for point_in_time")
-        selected_codes = universe["codes"]
+        baseline = definition is None or definition.baseline
+        if baseline:
+            results, inputs = self._baseline_rows(universe["codes"], asof_date, mode)
+            if definition:
+                for row in results:
+                    legacy_evidence(row, asof_date)
+        else:
+            results, inputs = evaluate_pool(self, universe["codes"], asof_date, mode, definition)
+        signed = 1 if definition and definition.spec["direction"] == "asc" else -1
+        score = "momentum_20" if baseline else "score"
+        eligible = sorted((r for r in results if r["status"] == "eligible"),
+                          key=lambda r: (signed * r["factors"][score], r["code"]))
+        for rank, row in enumerate(eligible, 1):
+            row["rank"] = rank
+            row["status"] = "selected" if rank <= max_selected else "not_matched"
+            if rank > max_selected:
+                row["reasons"].append("rank_limit")
+        quality = ("point_in_time" if mode == "point_in_time" else
+                   "survivorship_bias" if universe["quality"] == "survivorship_bias" else "revised_history")
+        run_id = uuid.uuid4().hex
+        params = {"max_selected": max_selected, "window": 20, "price_adjust": "backward", "rule_version": RULE_VERSION}
+        version = RULE_VERSION if baseline else definition.signature
+        if definition:
+            params.update(rule=definition.spec, rule_version=version, window=20 if baseline else definition.window)
+        with self.storage._session() as db:
+            db.execute("INSERT INTO screen_run VALUES (?,?,?,?,?,?,?,?,?)",
+                       (run_id, asof_date, mode, version, quality, _dump(universe), _dump(inputs), _dump(params), self.storage.clock.now_utc().isoformat()))
+            db.executemany("INSERT INTO screen_result VALUES (?,?,?,?,?,?)",
+                           [(run_id, r["code"], r["rank"], r["status"], _dump(r["reasons"]), _dump(r["factors"])) for r in results])
+        return self.get_screen(run_id, include_inputs=not compact)
+
+    def _baseline_rows(self, selected_codes, asof_date, mode):
         results = []
         inputs = {}
         start = (date.fromisoformat(asof_date) - timedelta(days=100)).isoformat()
@@ -173,26 +211,12 @@ class ResearchService:
                 if status == "eligible" and not (factors["momentum_20"] > 0 and factors["roeAvg"] > 0 and factors["CFOToNP"] > 0):
                     status = "not_matched"; reasons.append("baseline_v1_threshold")
                 results.append({"code": code, "status": status, "reasons": reasons, "factors": factors, "rank": None})
-        eligible = sorted((r for r in results if r["status"] == "eligible"), key=lambda r: (-r["factors"]["momentum_20"], r["code"]))
-        for rank, row in enumerate(eligible, 1):
-            row["rank"] = rank
-            row["status"] = "selected" if rank <= max_selected else "not_matched"
-            if rank > max_selected:
-                row["reasons"].append("rank_limit")
-        quality = ("point_in_time" if mode == "point_in_time" else
-                   "survivorship_bias" if universe["quality"] == "survivorship_bias" else "revised_history")
-        run_id = uuid.uuid4().hex
-        params = {"max_selected": max_selected, "window": 20, "price_adjust": "backward", "rule_version": RULE_VERSION}
-        with self.storage._session() as db:
-            db.execute("INSERT INTO screen_run VALUES (?,?,?,?,?,?,?,?,?)",
-                       (run_id, asof_date, mode, RULE_VERSION, quality, _dump(universe), _dump(inputs), _dump(params), self.storage.clock.now_utc().isoformat()))
-            db.executemany("INSERT INTO screen_result VALUES (?,?,?,?,?,?)",
-                           [(run_id, r["code"], r["rank"], r["status"], _dump(r["reasons"]), _dump(r["factors"])) for r in results])
-        return self.get_screen(run_id)
+        return results, inputs
 
-    def get_screen(self, run_id: str) -> dict:
+    def get_screen(self, run_id: str, *, include_inputs: bool = True) -> dict:
+        inputs = "inputs_json" if include_inputs else "'{}'"
         with self.storage._session() as db:
-            run = db.execute("SELECT asof_date,mode,rule_version,quality,universe_json,inputs_json,parameters_json,created_at FROM screen_run WHERE run_id=?", (run_id,)).fetchone()
+            run = db.execute(f"SELECT asof_date,mode,rule_version,quality,universe_json,{inputs},parameters_json,created_at FROM screen_run WHERE run_id=?", (run_id,)).fetchone()
             if not run:
                 raise ValueError("screen run not found")
             rows = db.execute("SELECT code,rank,status,reasons_json,factors_json FROM screen_result WHERE run_id=? ORDER BY rank IS NULL,rank,code", (run_id,)).fetchall()

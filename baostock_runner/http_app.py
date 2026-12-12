@@ -18,6 +18,9 @@ from starlette.routing import Route, compile_path, get_route_path
 from .query import QueryService, valid_code, valid_date
 from .research import ResearchService
 from .backtest import BacktestService
+from .weekly import price_limits, run_weekly
+from .rule_screens import catalogue
+from .screen_rules import compile_rule, describe
 
 
 class ApiAuth(BaseHTTPMiddleware):
@@ -49,7 +52,7 @@ class LocalJobs:
             db.execute("UPDATE app_jobs SET status='failed', error='service restarted', updated_at=? WHERE status IN ('queued','running')",
                        (self.storage.clock.now_utc().isoformat(),))
 
-    def submit(self, kind, request, fn):
+    def submit(self, kind, request, fn, *, with_progress=False):
         job_id = uuid.uuid4().hex
         now = self.storage.clock.now_utc().isoformat()
         with self.storage._session() as db:
@@ -58,7 +61,10 @@ class LocalJobs:
         def run():
             self._update(job_id, "running")
             try:
-                result = fn()
+                if with_progress:
+                    result = fn(lambda value: self._update(job_id, "running", result=value))
+                else:
+                    result = fn()
                 self._update(job_id, "succeeded", result=result)
             except Exception as exc:
                 self._update(job_id, "failed", error=str(exc))
@@ -71,13 +77,21 @@ class LocalJobs:
                        (status, json.dumps(result, ensure_ascii=False) if result is not None else None,
                         error, self.storage.clock.now_utc().isoformat(), job_id))
 
-    def get(self, job_id):
+    def get(self, job_id, include_input=False):
         with self.storage._session() as db:
             row = db.execute("SELECT kind,status,request_json,result_json,error,created_at,updated_at FROM app_jobs WHERE job_id=?", (job_id,)).fetchone()
         if not row:
             raise ValueError("job not found")
-        return {"job_id": job_id, "kind": row[0], "status": row[1], "request": json.loads(row[2]),
-                "result": json.loads(row[3]) if row[3] else None, "error": row[4],
+        request = json.loads(row[2])
+        result = json.loads(row[3]) if row[3] else None
+        progress = None
+        if row[0] == "weekly_portfolio":
+            if not include_input:
+                request.pop("boundaries_csv", None)
+            if row[1] == "running":
+                progress, result = result, None
+        return {"job_id": job_id, "kind": row[0], "status": row[1], "request": request,
+                "result": result, "progress": progress, "error": row[4],
                 "created_at": row[5], "updated_at": row[6]}
 
 
@@ -129,6 +143,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
         return {"server_time": storage.clock.now_utc().isoformat(),
                 "latest_trade_day": storage.latest_trade_date(gateway.clock.business_date().isoformat()),
                 "fetcher": fetcher.state,
+                "last_automatic_restart": gateway.last_automatic_restart,
                 "gateway": {"queue_length": gateway.jobs.qsize(), "circuit_breaker_open": gateway.breaker.is_set(),
                             "health": gateway.health_status()},
                 "budget": {"fetcher_used_today": storage.download_usage_today_conservative(),
@@ -191,10 +206,34 @@ def build_http_app(mcp, gateway, fetcher, settings):
         job = jobs.submit("screen", body, lambda: research.screen(**body))
         return JSONResponse(job, status_code=202)
 
+    async def rules(request):
+        if request.method == "POST":
+            return await run_in_threadpool(catalogue, gateway.storage, await request.json())
+        return await run_in_threadpool(catalogue, gateway.storage)
+
+    async def validate_rule(request):
+        return describe(compile_rule(await request.json()))
+
     async def create_backtest(request):
         body = await request.json()
+        if "boundaries_csv" in body:
+            body["boundaries"] = price_limits(body.pop("boundaries_csv"))
         job = jobs.submit("backtest", body, lambda: backtest.run(**body))
         return JSONResponse(job, status_code=202)
+
+    async def create_portfolio(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("回测参数应为 JSON 对象")
+        job = jobs.submit("weekly_portfolio", body, lambda progress: run_weekly(backtest, progress, **body),
+                          with_progress=True)
+        return JSONResponse(job, status_code=202)
+
+    async def portfolio_result(request):
+        result = backtest.get(request.path_params["run_id"])
+        if "portfolio" not in result:
+            raise ValueError("组合回测结果不存在")
+        return {key: value for key, value in result.items() if key not in {"price_snapshot", "boundaries"}}
 
     async def set_watchlist(request):
         body = await request.json()
@@ -226,7 +265,7 @@ def build_http_app(mcp, gateway, fetcher, settings):
         return FileResponse(path) if path.is_file() else PlainTextResponse("not found", status_code=404)
 
     async def job(request):
-        return jobs.get(request.path_params["job_id"])
+        return jobs.get(request.path_params["job_id"], include_input=request.query_params.get("include_input") == "1")
 
     routes = [
         Route("/healthz", health), Route("/readyz", ready),
@@ -246,8 +285,12 @@ def build_http_app(mcp, gateway, fetcher, settings):
         Route("/api/research/universes", respond(create_universe), methods=["POST"]),
         Route("/api/research/universes/{snapshot_id}", respond(lambda r: research.get_universe(r.path_params["snapshot_id"]))),
         Route("/api/research/screens", respond_accepted(create_screen), methods=["POST"]),
+        Route("/api/research/rules", respond(rules), methods=["GET", "POST"]),
+        Route("/api/research/rules/validate", respond(validate_rule), methods=["POST"]),
         Route("/api/research/screens/{run_id}", respond(lambda r: research.get_screen(r.path_params["run_id"]))),
         Route("/api/research/backtests", respond_accepted(create_backtest), methods=["POST"]),
+        Route("/api/research/portfolios", respond_accepted(create_portfolio), methods=["POST"]),
+        Route("/api/research/portfolios/{run_id}", respond(portfolio_result)),
         Route("/api/research/backtests/{run_id}", respond(lambda r: backtest.get(r.path_params["run_id"]))),
         Route("/api/research/export/{kind}/{run_id}", respond_accepted(export)),
     ]

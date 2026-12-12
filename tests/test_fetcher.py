@@ -50,10 +50,12 @@ def _ready_storage(storage, fetcher):
             {"calendar_date": today, "is_trading_day": 1},
             {"calendar_date": "2099-01-01", "is_trading_day": 1},
         ])
-        storage.put_daily_bars("sh.600000", "d", "3", [
+        bars = [
             {"date": today, "code": "sh.600000", "close": "10"},
             {"date": "2099-01-01", "code": "sh.600000", "close": "10"},
-        ])
+        ]
+        for flag in fetcher._adjustflags():
+            storage.put_daily_bars("sh.600000", "d", flag, bars)
     finally:
         storage.clock = saved_clock
 

@@ -1,15 +1,19 @@
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import heapq
 import itertools
 import json
 import os
+from pathlib import Path
 import queue
 import socket
 import threading
+import tempfile
 import time
 import uuid
 from typing import Any
+from weakref import WeakValueDictionary
 
 from .config import Settings
 from .storage import Storage
@@ -71,6 +75,7 @@ class BaoStockGateway:
         self._seq = itertools.count()
         self._closed = False
         self._queue_lock = threading.Lock()
+        self._forward_refresh_locks = WeakValueDictionary()
         self._foreground_since_background = 0
         self._active_job: Job | None = None
         self.stop_event = threading.Event()
@@ -86,6 +91,12 @@ class BaoStockGateway:
         # 忙碌标志：仅在上游登录或执行 Job 时才要求刷新心跳。
         # 空闲（队列为空）是正常状态而非卡死，否则 watchdog 会周期性误杀空闲进程。
         self._busy = False
+        self._upstream_operation: str | None = None
+        self._upstream_state = "offline" if self.settings.offline else "connecting"
+        self._last_upstream_success_at: str | None = None
+        self._recovered_at: str | None = None
+        self._restart_path = Path(self.settings.db_path).with_suffix(".watchdog.json")
+        self.last_automatic_restart = self._load_automatic_restart()
         self.worker = threading.Thread(target=self._worker, name="baostock-single-worker", daemon=True)
         self.worker.start()
         self.watchdog = None
@@ -225,31 +236,43 @@ class BaoStockGateway:
 
         A-02：force_refresh=True 时同时绕过参数缓存（use_cache 视为 False）与
         事实表"已覆盖"短路（即使本地已到 end_date 也全区间重查）。
+        前复权远端请求还会重拉已缓存日期，以统一更新历史价格的复权基准。
         写入采用字段级合并（storage.put_daily_bars merge=True），窄字段刷新不丢旧字段。
         """
         code, frequency, adjustflag = params["code"], params["frequency"], params["adjustflag"]
         start_date, end_date = params["start_date"], params["end_date"]
-        local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
-        latest = self.storage.latest_daily_bar(code, frequency, adjustflag)
-        fetched = False
-        if force_refresh:
-            # 强制刷新：绕过事实表覆盖判断，全区间重查（含已覆盖的头部/中间区间）。
-            query_params = dict(params)
-            use_cache = False
-        elif latest is None or not local:
-            query_params = dict(params)
-        elif latest < end_date:
-            query_params = dict(params, start_date=latest, end_date=end_date)
-        else:
-            query_params = None
-        if query_params is not None:
-            result = self.call("query_history_k_data_plus", query_params, use_cache=use_cache, priority=priority, origin=origin)
-            new_rows = result["data"]
-            # merge=True：窄字段/强制刷新不覆盖旧字段值（A-02 验收）。
-            self.storage.put_daily_bars(code, frequency, adjustflag, new_rows, merge=True)
-            fetched = not result["cache_hit"]
-            local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
         columns = [field.strip() for field in params["fields"].split(",")]
+        forward = frequency == "d" and adjustflag == "2"
+        lock = nullcontext()
+        if forward:
+            with self._queue_lock:
+                # Keep a stock's read, fetch and write in order across MCP, HTTP and fetcher.
+                lock = self._forward_refresh_locks.setdefault(code, threading.Lock())
+
+        with lock:
+            local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
+            if forward:
+                stored_dates = self.storage.get_daily_bar_dates(code, frequency, adjustflag)
+                query_params = self._forward_daily_query(params, columns, stored_dates, bool(local), force_refresh)
+            else:
+                latest = self.storage.latest_daily_bar(code, frequency, adjustflag)
+                if force_refresh or latest is None or not local:
+                    query_params = params
+                elif latest < end_date:
+                    query_params = dict(params, start_date=latest)
+                else:
+                    query_params = None
+            fetched = False
+            if query_params is not None:
+                result = self.call("query_history_k_data_plus", query_params,
+                                   use_cache=use_cache and not (force_refresh or forward),
+                                   priority=priority, origin=origin)
+                new_rows = result["data"]
+                if forward and set(stored_dates).difference(row.get("date") for row in new_rows):
+                    raise RuntimeError(f"Incomplete BaoStock forward-adjusted history for {code}")
+                self.storage.put_daily_bars(code, frequency, adjustflag, new_rows, merge=True)
+                fetched = not result["cache_hit"]
+                local = self.storage.get_daily_bars(code, frequency, adjustflag, start_date, end_date)
         rows = [[row.get(field) for field in columns] for row in local]
         return {
             "code": code,
@@ -262,6 +285,20 @@ class BaoStockGateway:
             "force_refresh": force_refresh,
             "request_count_today": self.storage.usage_today_conservative(),
         }
+
+    @staticmethod
+    def _forward_daily_query(params: dict[str, Any], columns: list[str], stored_dates: list[str],
+                             has_local_rows: bool, force_refresh: bool) -> dict[str, Any] | None:
+        # Ex-rights events can revise every older price. Refresh the cached span
+        # together and update all price fields even for a narrow output projection.
+        start, end = params["start_date"], params["end_date"]
+        if stored_dates:
+            if not force_refresh and has_local_rows and stored_dates[0] <= start and end <= stored_dates[-1]:
+                return None
+            start = min(start, stored_dates[0])
+            end = max(end, stored_dates[-1])
+        fields = dict.fromkeys(["date", "code", "open", "high", "low", "close", "preclose", *columns])
+        return dict(params, fields=",".join(fields), start_date=start, end_date=end)
 
     def _worker(self):
         bs = None
@@ -327,25 +364,30 @@ class BaoStockGateway:
             self._busy = True
             try:
                 self._record_attempt("session_login", {}, "login")
-                login = (bs.login(user_id=self.settings.user_id, password=self.settings.password)
-                         if self.settings.user_id else bs.login())
+                with self._track_upstream("session_login"):
+                    login = (bs.login(user_id=self.settings.user_id, password=self.settings.password)
+                             if self.settings.user_id else bs.login())
                 self._check_startup_response(login, "login")
                 logged_in = True
                 if self.settings.verify_after_login:
                     self._beat()
                     self._record_attempt("query_stock_basic", {"code": "sh.000001"}, "login_verification")
-                    self._check_startup_response(bs.query_stock_basic(code="sh.000001"), "post-login verification")
+                    with self._track_upstream("login_verification"):
+                        self._check_startup_response(bs.query_stock_basic(code="sh.000001"), "post-login verification")
                 self.last_activity = time.monotonic()
                 self.startup_error = None
+                self._upstream_succeeded()
                 return True
             except Exception as exc:
                 if logged_in:
                     try:
-                        bs.logout()
+                        with self._track_upstream("session_logout"):
+                            bs.logout()
                     except Exception:
                         pass
                 if not isinstance(exc, (ReconnectableFailure, *RECONNECTABLE_NETWORK_EXC)):
                     raise
+                self._upstream_state = "reconnecting"
                 self.startup_error = exc
                 self.ready.set()  # Let upstream callers fail promptly until a retry succeeds.
             finally:
@@ -374,6 +416,63 @@ class BaoStockGateway:
         """刷新 worker 心跳（watchdog 据此判断 worker 是否卡死）。"""
         self.last_heartbeat = time.monotonic()
 
+    @contextmanager
+    def _track_upstream(self, operation: str):
+        self._beat()
+        self._upstream_operation = operation
+        try:
+            yield
+        finally:
+            if self._upstream_state in {"connecting", "connected", "recovered"} and self._upstream_stall_seconds() is not None:
+                self._upstream_state = "unavailable"
+            self._upstream_operation = None
+            self._beat()
+
+    def _upstream_stall_seconds(self) -> int | None:
+        if not self._upstream_operation:
+            return None
+        age = time.monotonic() - self.last_heartbeat
+        threshold = min(60, max(30, self.settings.watchdog_timeout_seconds))
+        return int(age) if age >= threshold else None
+
+    def _upstream_succeeded(self) -> None:
+        now = self.clock.now_utc().isoformat()
+        self._last_upstream_success_at = now
+        if self._upstream_state in {"reconnecting", "retrying", "unavailable"}:
+            self._recovered_at = now
+        self._upstream_state = "recovered" if self._recovered_at else "connected"
+
+    def _write_automatic_restart(self, record: dict[str, Any]) -> None:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self._restart_path.parent,
+                                             prefix=self._restart_path.name + ".", delete=False) as target:
+                temp_path = Path(target.name)
+                json.dump(record, target)
+            temp_path.replace(self._restart_path)
+        except OSError as exc:
+            print(f"[watchdog] Unable to save restart record: {exc}", flush=True)
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _load_automatic_restart(self) -> dict[str, Any] | None:
+        try:
+            record = json.loads(self._restart_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict) or record.get("reason") != "worker_heartbeat_stalled" or not record.get("triggered_at"):
+            return None
+        if not record.get("restarted_at"):
+            record["restarted_at"] = self.clock.now_utc().isoformat()
+            self._write_automatic_restart(record)
+            if not self.settings.offline:
+                self._upstream_state = "reconnecting"
+        return record
+
     def _watchdog_tick(self) -> bool:
         """单次看门狗判定：worker 心跳停滞是否超过阈值（True = 应终止进程）。"""
         timeout = max(30, self.settings.watchdog_timeout_seconds)
@@ -383,11 +482,20 @@ class BaoStockGateway:
                 return False
             idle = time.monotonic() - self.last_heartbeat
             if idle > timeout:
+                job = self._active_job
+                operation = self._upstream_operation or (job.method if job else "gateway_startup")
                 print(
                     f"[watchdog] CRITICAL: gateway worker heartbeat stalled for {idle:.0f}s "
                     f"(> {timeout}s). Killing process to trigger container restart.",
                     flush=True,
                 )
+                self._write_automatic_restart({
+                    "reason": "worker_heartbeat_stalled",
+                    "operation": operation,
+                    "heartbeat_age_seconds": round(idle),
+                    "timeout_seconds": timeout,
+                    "triggered_at": self.clock.now_utc().isoformat(),
+                })
                 return True
         except Exception:
             pass
@@ -413,29 +521,35 @@ class BaoStockGateway:
 
     def _reconnect(self, bs) -> None:
         """主动重建 BaoStock 会话：logout -> login -> 轻量查询验证。"""
-        with self.session_lock:
-            try:
-                if bs is not None and bs.is_login():
-                    bs.logout()
-            except Exception:
-                pass
-            time.sleep(1)
-            self._record_attempt("session_login", {}, "relogin")
-            login = (
-                bs.login(user_id=self.settings.user_id, password=self.settings.password)
-                if self.settings.user_id
-                else bs.login()
-            )
-            if login.error_code != "0":
-                if login.error_code == BLACKLIST_CODE:
-                    self.breaker.set()
-                raise RuntimeError(f"BaoStock re-login failed: {login.error_code} {login.error_msg}")
-            if self.settings.verify_after_login:
-                self._record_attempt("query_stock_basic", {"code": "sh.000001"}, "login_verification")
-                rs = bs.query_stock_basic(code="sh.000001")
-                if rs.error_code != "0":
-                    raise RuntimeError(f"BaoStock post-login verification failed: {rs.error_code} {rs.error_msg}")
-            self.last_activity = time.monotonic()
+        self._upstream_state = "reconnecting"
+        try:
+            with self.session_lock:
+                try:
+                    if bs is not None and bs.is_login():
+                        with self._track_upstream("session_logout"):
+                            bs.logout()
+                except Exception:
+                    pass
+                time.sleep(1)
+                self._record_attempt("session_login", {}, "relogin")
+                with self._track_upstream("session_login"):
+                    login = (bs.login(user_id=self.settings.user_id, password=self.settings.password)
+                             if self.settings.user_id else bs.login())
+                if login.error_code != "0":
+                    if login.error_code == BLACKLIST_CODE:
+                        self.breaker.set()
+                    raise RuntimeError(f"BaoStock re-login failed: {login.error_code} {login.error_msg}")
+                if self.settings.verify_after_login:
+                    self._record_attempt("query_stock_basic", {"code": "sh.000001"}, "login_verification")
+                    with self._track_upstream("login_verification"):
+                        rs = bs.query_stock_basic(code="sh.000001")
+                    if rs.error_code != "0":
+                        raise RuntimeError(f"BaoStock post-login verification failed: {rs.error_code} {rs.error_msg}")
+                self.last_activity = time.monotonic()
+        except Exception:
+            self._upstream_state = "unavailable"
+            raise
+        self._upstream_succeeded()
 
     def _record_attempt(self, method: str, params: dict[str, Any], operation: str = "query"):
         job = self._active_job
@@ -455,15 +569,31 @@ class BaoStockGateway:
                             "background_request_count_today": background}, self.settings.audit_log_max_bytes)
 
     def health_status(self) -> dict[str, Any]:
+        worker_alive = self.worker.is_alive()
+        breaker_open = self.breaker.is_set()
+        operation = self._upstream_operation
+        stalled_seconds = None
+        connection_state = self._upstream_state
+        if self._closed or (not self.settings.offline and (breaker_open or not worker_alive)):
+            connection_state = "unavailable"
+        elif not self.settings.offline:
+            stalled_seconds = self._upstream_stall_seconds()
+            if stalled_seconds is not None:
+                connection_state = "stalled"
         return {
-            "healthy": self.ready.is_set() and self.startup_error is None and self.worker.is_alive(),
-            "ready": self.ready.is_set() and self.startup_error is None and not self.breaker.is_set(),
-            "worker_alive": self.worker.is_alive(),
-            "circuit_breaker_open": self.breaker.is_set(),
+            "healthy": self.ready.is_set() and self.startup_error is None and worker_alive,
+            "ready": self.ready.is_set() and self.startup_error is None and not breaker_open,
+            "worker_alive": worker_alive,
+            "circuit_breaker_open": breaker_open,
             "queue_length": self.jobs.qsize(),
             "queue_capacity": self.jobs.maxsize,
             "busy": self._busy,
             "closed": self._closed,
+            "connection_state": connection_state,
+            "operation": operation,
+            "stalled_seconds": stalled_seconds,
+            "last_successful_contact_at": self._last_upstream_success_at,
+            "recovered_at": self._recovered_at,
         }
 
     def _execute_robust(self, bs, method: str, p: dict[str, Any], use_cache: bool = True):
@@ -476,16 +606,16 @@ class BaoStockGateway:
             self._reconnect(bs)
         try:
             return self._execute(bs, method, p, use_cache)
-        except ReconnectableFailure:
+        except (ReconnectableFailure, *RECONNECTABLE_NETWORK_EXC):
             if not (self.settings.reconnect_on_failure and not self.breaker.is_set()):
+                self._upstream_state = "unavailable"
                 raise
             self._reconnect(bs)
-            return self._execute(bs, method, p, use_cache)
-        except RECONNECTABLE_NETWORK_EXC:
-            if not (self.settings.reconnect_on_failure and not self.breaker.is_set()):
+            try:
+                return self._execute(bs, method, p, use_cache)
+            except (ReconnectableFailure, *RECONNECTABLE_NETWORK_EXC):
+                self._upstream_state = "unavailable"
                 raise
-            self._reconnect(bs)
-            return self._execute(bs, method, p, use_cache)
 
     def _execute(self, bs, method: str, p: dict[str, Any], use_cache: bool = True):
         if self.settings.offline:
@@ -513,7 +643,8 @@ class BaoStockGateway:
             for attempt in range(attempts):
                 self._record_attempt(method, p, f"query_attempt_{attempt + 1}")
                 try:
-                    rs = fn(**p)
+                    with self._track_upstream(method):
+                        rs = fn(**p)
                 except Exception as exc:
                     self.storage.audit({"interface": method, **p,
                                         "origin": self._active_job.origin if self._active_job else "maintenance",
@@ -522,6 +653,7 @@ class BaoStockGateway:
                                         "error_type": type(exc).__name__, "error": str(exc)[:1000]}, self.settings.audit_log_max_bytes)
                     if not isinstance(exc, RECONNECTABLE_NETWORK_EXC) or attempt + 1 == attempts:
                         raise
+                    self._upstream_state = "retrying"
                     delay = self.settings.retry_delays[min(attempt, len(self.settings.retry_delays) - 1)] if self.settings.retry_delays else 5
                     time.sleep(delay)
                     continue
@@ -537,27 +669,30 @@ class BaoStockGateway:
                                     "error_code": rs.error_code, "error": str(rs.error_msg)[:1000]}, self.settings.audit_log_max_bytes)
                 if attempt + 1 == attempts:
                     raise ReconnectableFailure(f"BaoStock query failed after {attempts} attempts: {rs.error_code} {rs.error_msg}")
+                if rs.error_code in LOGIN_NETWORK_CODES:
+                    self._upstream_state = "retrying"
                 delay = self.settings.retry_delays[min(attempt, len(self.settings.retry_delays) - 1)] if self.settings.retry_delays else 5
                 time.sleep(delay)
             self.last_activity = time.monotonic()
             rows = []
             loop_started = time.monotonic()
-            while rs.next():
-                rows.append(dict(zip(rs.fields, rs.get_row_data())))
-                # 死循环防护：baostock 半开连接下 rs.next() 可能永远返回 True。
-                # 行数上限 + 遍历超时双保险，避免 worker 被占死（CPU 空转、Job 排队）。
-                if len(rows) > self.settings.max_result_rows:
-                    raise RuntimeError(
-                        f"BaoStock result set exceeded {self.settings.max_result_rows} rows; "
-                        "aborting to prevent rs.next() dead-loop"
-                    )
-                if time.monotonic() - loop_started > self.settings.watchdog_timeout_seconds:
-                    raise ReconnectableFailure(
-                        "BaoStock rs.next() stalled (result set read timed out); "
-                        "connection likely half-open"
-                    )
-                if len(rows) % 100 == 0:
-                    self._beat()
+            with self._track_upstream(method):
+                while rs.next():
+                    rows.append(dict(zip(rs.fields, rs.get_row_data())))
+                    # 行数和时间上限防止半开连接时 rs.next() 一直返回 True。
+                    if len(rows) > self.settings.max_result_rows:
+                        raise RuntimeError(
+                            f"BaoStock result set exceeded {self.settings.max_result_rows} rows; "
+                            "aborting to prevent rs.next() dead-loop"
+                        )
+                    if time.monotonic() - loop_started > self.settings.watchdog_timeout_seconds:
+                        raise ReconnectableFailure(
+                            "BaoStock rs.next() stalled (result set read timed out); "
+                            "connection likely half-open"
+                        )
+                    if len(rows) % 100 == 0:
+                        self._beat()
+            self._upstream_succeeded()
             count = self.storage.usage_today_conservative()
         payload = {"data": rows, "cache_hit": False, "request_count_today": count}
         if use_cache:

@@ -54,7 +54,7 @@ class Settings:
     # 财务回填 dataset 列表，逗号分隔：profit,growth,balance,cash_flow,operation,dupont
     fetch_financial_datasets: str = os.getenv("BAOSTOCK_FETCH_FINANCIAL_DATASETS", "profit")
     # 日线缓存复权方式，逗号分隔：3=不复权, 1=后复权, 2=前复权
-    fetch_adjustflags: str = os.getenv("BAOSTOCK_FETCH_ADJUSTFLAGS", "3")
+    fetch_adjustflags: str = os.getenv("BAOSTOCK_FETCH_ADJUSTFLAGS", "3,2")
     # 是否回填分红数据
     fetch_include_dividends: bool = os.getenv("BAOSTOCK_FETCH_INCLUDE_DIVIDENDS", "false").lower() == "true"
     # 是否回填复权因子

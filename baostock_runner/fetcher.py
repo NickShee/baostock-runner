@@ -355,7 +355,7 @@ class Fetcher:
 
     def _adjustflags(self) -> list[str]:
         return list(dict.fromkeys(flag.strip() for flag in self.settings.fetch_adjustflags.split(",")
-                                  if flag.strip())) or ["3"]
+                                  if flag.strip())) or ["3", "2"]
 
     # ---------- C-02: daily_batch 主采集（按日批量接口） ----------
 
@@ -648,7 +648,9 @@ class Fetcher:
                 remaining = gaps[(code, af)]
                 attempted_window = False
                 try:
-                    windows = _merge_date_windows(days)
+                    # One forward-adjusted request refreshes the stored span together.
+                    windows = ([{"start": min(days), "end": max(days), "days": len(days)}]
+                               if af == "2" else _merge_date_windows(days))
                     sorted_days = iter(sorted(days))
                     for win in windows:
                         if request_limit is not None and request_count >= request_limit:

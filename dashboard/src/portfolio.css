@@ -1,0 +1,55 @@
+.console-tabs, .portfolio-tabs, .portfolio-actions, .plot-key { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.console-tabs { margin: 0 0 20px; border-bottom: 1px solid #29394e; }
+.console-tabs button, .portfolio-tabs button { padding: 9px 14px; color: #a7b5ca; background: transparent; border: 0; border-bottom: 2px solid transparent; }
+.console-tabs button[aria-pressed="true"], .portfolio-tabs button[aria-pressed="true"] { color: #9dc6ff; border-bottom-color: #84baff; }
+.portfolio { --muted: #a0b1c6; font-variant-numeric: tabular-nums; }
+.portfolio fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.portfolio label { display: grid; gap: 6px; font-size: 13px; color: #c2d0e0; }
+.portfolio input, .portfolio select { width: 100%; min-width: 0; }
+.portfolio input[type=file] { max-width: 330px; font-size: 12px; }
+.portfolio .portfolio-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 12px 0; }
+.portfolio .portfolio-rule, .portfolio .run-summary, .week-detail p { color: #b8c7db; line-height: 1.65; font-size: 13px; }
+.portfolio .portfolio-rule { margin: 11px 0; }
+.portfolio details { border-block: 1px solid #2b3a50; padding: 12px 0; }
+.portfolio summary { cursor: pointer; color: #b2cfff; }
+.boundary-input { display: flex; gap: 16px; flex-wrap: wrap; align-items: end; margin: 15px 0 7px; }
+.portfolio a { color: #9bc5ff; }
+.portfolio form .primary { margin-top: 16px; }
+.portfolio :focus-visible, .console-tabs button:focus-visible { outline: 2px solid #a8d1ff; outline-offset: 2px; }
+.portfolio button:not(.primary):not(.week-toggle):not(.portfolio-metrics button):not(.portfolio-tabs button) {
+  background: #1d2b42; border: 1px solid #3b506e; border-radius: 6px; padding: 6px 10px; color: #c4dcff;
+}
+.portfolio .notice small { display: block; overflow-wrap: anywhere; }
+.portfolio-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); margin: 0 0 14px; border: 1px solid #2c3b51; border-radius: 12px; background: #131d2d; overflow: hidden; }
+.portfolio-metrics > * { text-align: left; padding: 17px; background: transparent; color: #edf3ff; border: 0; border-right: 1px solid #2a394e; min-width: 0; }
+.portfolio-metrics button:not(:disabled):hover { background: #24354e; }
+.portfolio-metrics button:disabled { cursor: default; }
+.portfolio-metrics span { display: block; font-size: 12px; color: var(--muted); }
+.portfolio-metrics strong { display: block; margin-top: 7px; font-size: clamp(17px,2.3vw,28px); overflow-wrap: anywhere; }
+.portfolio-results { display: grid; grid-template-columns: minmax(0, 2.35fr) minmax(230px, 1fr); gap: 14px; }
+.portfolio-results > * { min-width: 0; }
+.plot-key { gap: 17px; font-size: 12px; color: #c3d0df; margin-bottom: 8px; }
+.plot-key span::before { content: ''; width: 12px; height: 3px; margin-right: 5px; display: inline-block; background: #6bdfbf; vertical-align: middle; }
+.plot-key span:nth-child(2)::before { background: #f4ad87; }
+.plot-key span:nth-child(3)::before { width: 6px; height: 6px; border-radius: 50%; background: #c0cef1; }
+.portfolio-plot { position: relative; }
+.drawdown-band, .day-line { position: absolute; z-index: 2; pointer-events: none; top: 0; bottom: 28px; }
+.drawdown-band { background: #eba26a24; border-inline: 1px solid #d78c62; }
+.day-line { border-left: 1px dashed #b7cbe7; }
+.focus-caption, .portfolio-empty { padding: 12px 0; font-size: 13px; color: var(--muted); }
+.holdings-totals { margin-top: 16px; }
+.holdings-totals dd { text-align: right; }
+.week-toggle { width: 100%; display: flex; align-items: center; gap: 15px; background: transparent; color: #c8d6e9; border: 0; border-bottom: 1px solid #28394e; padding: 13px 3px; text-align: left; }
+.week-toggle span:last-child { margin-left: auto; }
+.week-toggle[aria-expanded="true"] { color: #95d9c6; }
+.week-detail { background: #142033; padding: 12px; border-radius: 6px; }
+@media(max-width: 780px) {
+  .portfolio-results { grid-template-columns: 1fr; gap: 0; }
+  .portfolio .portfolio-fields, .portfolio-metrics { grid-template-columns: 1fr 1fr; }
+}
+@media(max-width: 500px) {
+  .portfolio .panel-title, .week-toggle { align-items: start; gap: 6px; flex-wrap: wrap; }
+  .portfolio .panel { padding: 14px; }
+  .portfolio .portfolio-fields { gap: 10px; }
+  .week-toggle span { font-size: 12px; }
+}

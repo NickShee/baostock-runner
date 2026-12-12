@@ -8,6 +8,7 @@ from unittest.mock import patch
 from baostock_runner.storage import Storage, SCHEMA_VERSION
 from baostock_runner.research import ResearchService
 from baostock_runner.backtest import BacktestService
+from baostock_runner.weekly import price_limits, run_weekly
 from baostock_runner.query import QueryService, valid_date, page
 
 
@@ -104,6 +105,53 @@ class ResearchFlowTests(unittest.TestCase):
         run = self.backtest.run([first['run_id'], second_screen['run_id']], '2026-10-06', boundaries=boundaries)
         self.assertTrue(any(f['date'] == '2026-10-05' and f['side'] == 'sell' for f in run['fills']))
         self.assertTrue(all(day['cash'] >= -1e-6 for day in run['daily']))
+
+    def test_short_week_executes_pending_order_before_new_close_signal(self):
+        # The following exchange week has only a Monday session.
+        self.storage.put_trade_calendar([{'calendar_date': '2026-09-29', 'is_trading_day': 0},
+                                         {'calendar_date': '2026-10-05', 'is_trading_day': 1}])
+        self.storage.put_daily_bars(self.code, 'd', '1', [
+            {'date': '2026-10-05', 'open': 9, 'close': 9, 'turn': 2, 'tradestatus': '1'}])
+        progress = []
+        result = run_weekly(self.backtest, progress.append, '2026-09-23', '2026-10-05', codes=[self.code],
+                            boundary_source='fixture', boundaries_csv='\ufeffdate,code,up,down\r\n'
+                            '2026-09-28,sh.600000,100,1\r\n2026-10-05,sh.600000,100,1\r\n')
+        report = self.backtest.get(result['run_id'])
+        weeks = report['portfolio']['weeks']
+        self.assertEqual([(w['signal_date'], w['execution_date']) for w in weeks],
+                         [('2026-09-25', '2026-09-28'), ('2026-09-28', '2026-10-05')])
+        self.assertEqual([p['phase'] for p in progress], ['screen', 'screen', 'nav'])
+        self.assertEqual(report['daily'][0]['date'], '2026-09-23')
+        self.assertEqual(report['fills'][0]['date'], '2026-09-28')
+        self.assertEqual(report['fills'][0]['signal_date'], '2026-09-25')
+        self.assertLess(report['metrics']['max_drawdown'], 0)
+        self.assertEqual(report['portfolio']['config']['boundary_source'], 'fixture')
+
+    def test_weekly_distinguishes_cash_and_missing_inputs(self):
+        def run(**kwargs):
+            job = run_weekly(self.backtest, lambda p: None, '2026-09-25', '2026-09-29', **kwargs)
+            return self.backtest.get(job['run_id'])
+
+        blocked = run(codes=[self.code])
+        self.assertIsNone(blocked['metrics']['cumulative_return'])
+        self.assertEqual(blocked['daily'][1]['reasons'][0],
+                         {'code': self.code, 'signal_date': '2026-09-25', 'side': 'buy', 'reason': 'price_limit_unknown'})
+        missing = run(codes=['sz.000001'])
+        self.assertEqual(missing['quality_reasons'], ['screen_data_missing'])
+        self.assertEqual(missing['portfolio']['weeks'][0]['screen_gaps'][0]['code'], 'sz.000001')
+        self.storage.put_financials('profit', self.code, 2026, 2, {'roeAvg': '-1', 'pubDate': '2026-08-01'})
+        cash = run(codes=[self.code])
+        self.assertEqual(cash['metrics']['cumulative_return'], 0)
+        self.assertEqual(cash['portfolio']['weeks'][0]['targets'], [])
+        self.assertIn('baseline_v1_threshold', cash['portfolio']['weeks'][0]['reasons'])
+        with self.assertRaisesRegex(ValueError, '周末收盘'):
+            run_weekly(self.backtest, lambda p: None, '2026-09-28', '2026-09-29', codes=[self.code])
+
+    def test_csv_reports_invalid_and_duplicate_rows(self):
+        for row in ('2026-09-28,sh.600000,inf,1', '2026-09-28,sh.600000,8,10',
+                    '2026-02-30,sh.600000,10,8', '2026-09-28,sh.600000,12,9\n2026-09-28,sh.600000,12,9'):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, 'CSV 第'):
+                price_limits('date,code,up,down\n' + row)
 
     def test_query_validation_and_pagination(self):
         with self.assertRaises(ValueError):

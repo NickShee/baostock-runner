@@ -80,6 +80,20 @@ class DailyCollectionRegressionTest(unittest.TestCase):
         self.assertEqual(self.gateway.daily_bars.call_count, 1)
         self.assertEqual(self.gateway.daily_bars.call_args.args[0]['adjustflag'], '3')
 
+    def test_forward_backfill_fetches_separate_gaps_in_one_request(self):
+        self.fetcher = Fetcher(self.gateway, replace(
+            self.settings, fetch_adjustflags='3,2', daily_batch_window_days=4))
+        self.seed('sh.600000', ['2026-09-21', '2026-09-22', '2026-09-23', '2026-09-24'], flags=('3',))
+        self.seed('sh.600000', ['2026-09-22', '2026-09-24'], flags=('2',))
+
+        self.assertTrue(self.fetcher._fetch_daily_batch())
+        self.gateway.daily_bars.assert_called_once()
+        params = self.gateway.daily_bars.call_args.args[0]
+        self.assertEqual(params['adjustflag'], '2')
+        self.assertEqual((params['start_date'], params['end_date']), ('2026-09-21', '2026-09-23'))
+        self.assertTrue(self.gateway.daily_bars.call_args.kwargs['force_refresh'])
+        self.assertFalse(self.fetcher._fetch_daily_batch())
+
     def test_middle_gap_is_repaired_even_when_latest_bar_exists(self):
         self.seed('sh.600000', ['2026-09-21', '2026-09-23', '2026-09-24'])
         self.assertTrue(self.fetcher._fetch_daily_batch())

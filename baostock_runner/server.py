@@ -39,6 +39,8 @@ def get_stock_daily_bars(code: str, start_date: str, end_date: str,
     code examples: sh.600000, sz.000001, bj.430047. adjust is none, forward, or backward.
     Dates use YYYY-MM-DD. force_refresh=True bypasses both the parameter cache and the
     local fact-table coverage check (full-range re-fetch; merged so old fields are kept).
+    A remote forward-adjusted request includes the cached date range so older prices
+    are updated to the same adjustment basis.
     """
     if not re.fullmatch(r"(?:sh|sz|bj)\.\d{6}", code):
         raise ValueError("code must look like sh.600000, sz.000001, or bj.430047")

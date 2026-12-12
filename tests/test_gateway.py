@@ -6,6 +6,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 from baostock_runner.config import Settings
 from baostock_runner.gateway import BaoStockGateway, Job, ReconnectableFailure
@@ -101,6 +102,50 @@ class GatewayTest(unittest.TestCase):
             finally:
                 gateway.close()
 
+    def test_forward_refresh_keeps_one_price_basis_across_stored_dates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gateway = BaoStockGateway(Settings(
+                db_path=os.path.join(directory, "data.sqlite3"),
+                log_path=os.path.join(directory, "audit.jsonl"), offline=True,
+            ))
+            self.addCleanup(gateway.close)
+            code, previous, latest = "sh.600000", "2026-09-15", "2026-09-16"
+            gateway.storage.put_daily_bars(code, "d", "3", [{"date": previous, "close": 10}])
+            gateway.storage.put_daily_bars(code, "d", "2", [
+                {"date": previous, "open": 9, "high": 11, "low": 8, "close": 10, "preclose": 9, "volume": 100},
+            ])
+            params = {"code": code, "fields": "close", "start_date": latest, "end_date": latest,
+                      "frequency": "d", "adjustflag": "2"}
+            new_bar = {"date": latest, "open": 5, "high": 6, "low": 5, "close": 6, "preclose": 5}
+            old_bar = {"date": previous, "open": 4.5, "high": 5.5, "low": 4, "close": 5, "preclose": 4.5}
+
+            with patch.object(gateway, "call", side_effect=[
+                {"data": [new_bar], "cache_hit": False},
+                {"data": [old_bar, new_bar], "cache_hit": False},
+            ]) as upstream:
+                with self.assertRaisesRegex(RuntimeError, "Incomplete BaoStock forward-adjusted history"):
+                    gateway.daily_bars(params)
+                self.assertEqual(gateway.storage.latest_daily_bar(code, "d", "2"), previous)
+
+                result = gateway.daily_bars(params)
+                self.assertEqual(result["columns"], ["close"])
+                self.assertEqual(result["rows"], [[6.0]])
+                method, request = upstream.call_args.args
+                self.assertEqual(method, "query_history_k_data_plus")
+                self.assertEqual((request["start_date"], request["end_date"]), (previous, latest))
+                self.assertEqual(request["adjustflag"], "2")
+                self.assertEqual(set(request["fields"].split(",")),
+                                 {"date", "code", "open", "high", "low", "close", "preclose"})
+                self.assertFalse(upstream.call_args.kwargs["use_cache"])
+                self.assertTrue(gateway.daily_bars(params)["cache_hit"])
+                self.assertEqual(upstream.call_count, 2)
+
+            updated = gateway.storage.get_daily_bars(code, "d", "2", previous, previous)[0]
+            self.assertEqual([updated[field] for field in ("open", "high", "low", "close", "preclose", "volume")],
+                             [4.5, 5.5, 4.0, 5.0, 4.5, 100.0])
+            raw = gateway.storage.get_daily_bars(code, "d", "3", previous, previous)[0]
+            self.assertEqual(raw["close"], 10.0)
+
     def test_generic_methods_are_available_offline(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
@@ -182,12 +227,14 @@ class GatewayTest(unittest.TestCase):
                 self.assertTrue(gateway.health_status()["worker_alive"])
                 self.assertFalse(gateway.health_status()["ready"])
                 self.assertTrue(gateway.health_status()["busy"])
+                self.assertEqual(gateway.health_status()["connection_state"], "reconnecting")
                 allow_login.set()
                 deadline = time.monotonic() + 5
                 while not gateway.health_status()["ready"] and time.monotonic() < deadline:
                     time.sleep(0.01)
                 result = gateway.call("query_history_k_data_plus", params)
                 self.assertEqual(result["data"][0]["date"], "2026-11-03")
+                self.assertEqual(gateway.health_status()["connection_state"], "recovered")
                 self.assertEqual(fake.login_count, 2)
                 self.assertEqual(gateway.storage.usage_today(), 4)
             finally:
@@ -417,6 +464,44 @@ class GatewayTest(unittest.TestCase):
                 # 心跳新鲜：忙碌但正常推进，不应误杀
                 gateway.last_heartbeat = time.monotonic()
                 self.assertFalse(gateway._watchdog_tick())
+            finally:
+                gateway.close()
+
+            restarted = BaoStockGateway(settings)
+            try:
+                record = restarted.last_automatic_restart
+                self.assertEqual(record["reason"], "worker_heartbeat_stalled")
+                self.assertEqual(record["timeout_seconds"], 30)
+                self.assertGreater(record["heartbeat_age_seconds"], 30)
+                self.assertTrue(record["triggered_at"])
+                self.assertTrue(record["restarted_at"])
+            finally:
+                restarted.close()
+            restarted_again = BaoStockGateway(settings)
+            try:
+                self.assertEqual(restarted_again.last_automatic_restart, record)
+            finally:
+                restarted_again.close()
+
+    def test_only_upstream_io_without_progress_is_reported_as_stalled(self):
+        self._install_fake_baostock(_FakeBS())
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(db_path=os.path.join(directory, "data.sqlite3"),
+                                log_path=os.path.join(directory, "audit.jsonl"),
+                                min_interval_seconds=0, watchdog_enabled=False, offline=False)
+            gateway = BaoStockGateway(settings)
+            try:
+                self.assertTrue(gateway.ready.wait(5))
+                gateway.last_heartbeat = time.monotonic() - 90
+                self.assertEqual(gateway.health_status()["connection_state"], "connected")
+                with gateway._track_upstream("query_cash_flow_data"):
+                    gateway.last_heartbeat = time.monotonic() - 65
+                    health = gateway.health_status()
+                    self.assertEqual(health["connection_state"], "stalled")
+                    self.assertEqual(health["operation"], "query_cash_flow_data")
+                    self.assertGreaterEqual(health["stalled_seconds"], 65)
+                gateway._upstream_succeeded()
+                self.assertEqual(gateway.health_status()["connection_state"], "recovered")
             finally:
                 gateway.close()
 

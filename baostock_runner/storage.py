@@ -734,6 +734,15 @@ class Storage:
             ).fetchone()
         return row[0] if row and row[0] else None
 
+    def get_daily_bar_dates(self, code: str, frequency: str, adjustflag: str) -> list[str]:
+        with self._session() as db:
+            rows = db.execute(
+                """SELECT bar_date FROM daily_bars WHERE code=? AND frequency=? AND adjustflag=?
+                   ORDER BY bar_date""",
+                (code, frequency, adjustflag),
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def put_daily_bars(self, code: str, frequency: str, adjustflag: str,
                        rows: list[dict[str, Any]], merge: bool = True):
         """写入日线行。A-02：字段级合并，窄字段请求不覆盖旧值。

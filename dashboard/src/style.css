@@ -10,6 +10,13 @@ button { cursor: pointer; }
 h1, h2, h3, p { margin: 0; } h1 { font-size: clamp(25px, 4vw, 36px); letter-spacing: -.04em; } h2 { font-size: 17px; } h3 { font-size: 16px; }
 .health { color: #9eacc3; display: flex; align-items: center; gap: 8px; font-size: 13px; } .health small { color: #667894; margin-left: 4px; }
 .health i { width: 9px; height: 9px; border-radius: 50%; background: #43c59e; box-shadow: 0 0 13px #43c59e; } .health i.bad { background: #ef6a75; box-shadow: 0 0 13px #ef6a75; }
+.health i { flex-shrink: 0; }
+.health i.warn { background: #e3ac61; box-shadow: none; }
+.health i.neutral { background: #8190a9; box-shadow: none; }
+.upstream-panel { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.upstream-panel .health { font-size: 17px; font-weight: 650; color: #edf3ff; }
+.upstream-panel p, .upstream-panel time { display: block; margin-top: 5px; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .upstream-panel { grid-template-columns: 1fr; } }
 .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 14px; }
 .metric, .panel { background: rgba(17, 26, 43, .86); border: 1px solid #22314a; border-radius: 13px; box-shadow: 0 12px 35px rgba(0,0,0,.12); }
 .metric { padding: 18px 20px; min-height: 106px; } .metric span, .metric small, .muted, .metric small { color: #8190a9; font-size: 12px; display: block; } .metric strong { font-size: 25px; display: block; margin: 9px 0 5px; }

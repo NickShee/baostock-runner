@@ -25,12 +25,17 @@ class BacktestService:
             fee_bps: float = 10, slippage_bps: float = 5, max_pending_days: int = 3,
             boundaries: dict[str, dict[str, dict[str, float]]] | None = None,
             price_snapshot: dict[str, dict[str, dict]] | None = None) -> dict:
+        return self.simulate(screen_run_ids, end_date, initial_cash, fee_bps, slippage_bps,
+                             max_pending_days, boundaries, price_snapshot)
+
+    def simulate(self, screen_run_ids, end_date, initial_cash, fee_bps, slippage_bps,
+                 max_pending_days, boundaries, price_snapshot, *, portfolio=None):
         valid_date(end_date)
         if not screen_run_ids or len(screen_run_ids) > 520:
             raise ValueError("1 to 520 screen runs required")
         if not 0 < initial_cash <= 1e12 or not 0 <= fee_bps <= 100 or not 0 <= slippage_bps <= 100 or not 1 <= max_pending_days <= 3:
             raise ValueError("invalid backtest assumptions")
-        screens = [self.research.get_screen(i) for i in screen_run_ids]
+        screens = [self.research.get_screen(i, include_inputs=False) for i in screen_run_ids]
         screens.sort(key=lambda s: s["asof_date"])
         if len({s["asof_date"] for s in screens}) != len(screens):
             raise ValueError("duplicate signal date")
@@ -40,7 +45,9 @@ class BacktestService:
             raise ValueError("signal universe date mismatch")
         if any(s["rule_version"] != screens[0]["rule_version"] or s["mode"] != screens[0]["mode"] for s in screens):
             raise ValueError("incompatible signal versions")
-        start_date = screens[0]["asof_date"]
+        if any("rule" in s["parameters"] for s in screens) and len({s["parameters"]["max_selected"] for s in screens}) > 1:
+            raise ValueError("不同持股数的规则快照不能混用")
+        start_date = portfolio["config"]["start_date"] if portfolio else screens[0]["asof_date"]
         with self.storage._session() as db:
             calendar = [r[0] for r in db.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ? AND ? ORDER BY calendar_date", (start_date, end_date))]
         if not calendar or calendar[-1] < end_date and not self.storage.is_trading_day(end_date):
@@ -71,19 +78,12 @@ class BacktestService:
         orders, fills, daily = [], [], []
         total_fees = 0.0
         traded_notional = 0.0
+        screen_incomplete = bool(portfolio and any(w["screen_gaps"] for w in portfolio["weeks"]))
         incomplete = False
         peak = initial_cash
         prior_nav = initial_cash
         for day_index, day in enumerate(calendar):
             day_reasons = []
-            # Close signal creates orders for the following trading day. Never execute here.
-            if day in signal:
-                target = signal[day][:10]
-                pending = {code: {"code": code, "side": "sell" if code not in target else "target",
-                                  "created_day": day_index, "signal_date": day, "target_count": len(target)}
-                           for code in set(holdings) | set(target)}
-                for order in pending.values():
-                    orders.append({**order, "status": "pending"})
             def opening(code):
                 row = bars.get(code, {}).get(day)
                 return _finite(row.get("open")) if row else None
@@ -107,13 +107,14 @@ class BacktestService:
                 bar = bars.get(code, {}).get(day)
                 op = _finite(bar.get("open")) if bar else None
                 if not bar or bar.get("tradestatus") != "1" or op is None:
-                    day_reasons.append({"code": code, "reason": "suspended_or_open_missing"}); continue
+                    day_reasons.append({"code": code, "signal_date": order["signal_date"], "reason": "suspended_or_open_missing"}); continue
                 bound = boundaries.get(day, {}).get(code)
                 if not bound or _finite(bound.get("up")) is None or _finite(bound.get("down")) is None:
-                    day_reasons.append({"code": code, "reason": "price_limit_unknown"}); continue
+                    incomplete |= portfolio is not None
+                    day_reasons.append({"code": code, "signal_date": order["signal_date"], "side": direction(code, order), "reason": "price_limit_unknown"}); continue
                 side = direction(code, order)
                 if side == "buy" and op >= bound["up"] or side == "sell" and op <= bound["down"]:
-                    day_reasons.append({"code": code, "reason": "price_limit_blocked"}); continue
+                    day_reasons.append({"code": code, "signal_date": order["signal_date"], "side": side, "reason": "price_limit_blocked"}); continue
                 price = op * (1 + slippage_bps / 10000 * (1 if side == "buy" else -1))
                 fee_rate = fee_bps / 10000
                 if side == "sell":
@@ -147,6 +148,15 @@ class BacktestService:
                               "price": price, "gross": gross, "fee": fee, "signal_date": order["signal_date"]})
                 orders.append({**order, "date": day, "status": "filled"})
                 del pending[code]
+            # Process outstanding orders at the open before replacing targets at the close.
+            if day in signal:
+                target = signal[day][:10]
+                for order in pending.values():
+                    orders.append({**order, "date": day, "status": "superseded"})
+                pending = {code: {"code": code, "side": "sell" if code not in target else "target",
+                                  "created_day": day_index, "signal_date": day, "target_count": len(target)}
+                           for code in sorted(set(holdings) | set(target))}
+                orders.extend({**order, "status": "pending"} for order in pending.values())
             positions = []
             nav = cash
             for code, qty in sorted(holdings.items()):
@@ -171,10 +181,13 @@ class BacktestService:
             prior_nav = nav
         if pending:
             incomplete = True
+            orders.extend({**order, "date": calendar[-1], "status": "pending_at_end"} for order in pending.values())
         if not daily:
             raise ValueError("no trading days in backtest")
         signal_quality = ("survivorship_bias" if any(s["quality"] == "survivorship_bias" for s in screens) else
                           "revised_history" if any(s["quality"] != "point_in_time" for s in screens) else "point_in_time")
+        execution_incomplete = incomplete
+        incomplete |= screen_incomplete
         result_quality = "incomplete" if incomplete else "revised_history" if signal_quality == "point_in_time" else signal_quality
         result = {"model": "adjusted_price_approximation", "screen_run_ids": screen_run_ids,
                   "price_snapshot": bars, "boundaries": boundaries,
@@ -185,12 +198,16 @@ class BacktestService:
                               "max_drawdown": None if incomplete else min(r["drawdown"] for r in daily),
                               "turnover": traded_notional / initial_cash, "fees": total_fees},
                   "quality": result_quality, "signal_quality": signal_quality,
-                  "quality_reasons": (["valuation_or_order_incomplete"] if incomplete else []) +
+                  "quality_reasons": (["valuation_or_order_incomplete"] if execution_incomplete else []) +
                                      (["user_supplied_price_boundaries_unverified"] if signal_quality == "point_in_time" else []),
                   "assumptions": {"initial_cash": initial_cash, "fee_bps": fee_bps,
                                   "slippage_bps": slippage_bps, "max_pending_days": max_pending_days,
                                   "fractional_shares": True, "price_adjust": "backward",
                                   "signal": "last_trading_close_of_week", "execution": "next_trading_open"}}
+        if portfolio:
+            result["portfolio"] = portfolio
+            if screen_incomplete:
+                result["quality_reasons"].append("screen_data_missing")
         run_id = uuid.uuid4().hex
         with self.storage._session() as db:
             db.execute("INSERT INTO backtest_run VALUES (?,?,?,?,?,?,?)",

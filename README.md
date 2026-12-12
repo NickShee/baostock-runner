@@ -12,7 +12,9 @@ MCP 客户端须在每个请求上发送 `Authorization: Bearer <token>`，控�
 `GET /api/stocks/{code}/chip-distribution?date=YYYY-MM-DD` 按需从 SQLite 估算当日筹码，返回观察日价格口径下的 100 档分布、筹码峰和中央 70% 区间。需要至少 60 条有效交易日，从 2018 年起读取历史，使用同日后复权与不复权收盘价换算价位；输出为模型估算。`GET /api/stocks/{code}/macd-input` 返回精简的后复权收盘价序列，供前端计算日线 MACD。
 
 证券查询默认游标分页 500 行，`limit` 上限 5000；`POST /api/stocks/{code}/daily/refresh`
-返回 202 与 `job_id`，`GET /api/jobs/{job_id}` 查询进度。研究接口包括
+返回 202 与 `job_id`，`GET /api/jobs/{job_id}` 查询进度。控制台个股查询可切换不复权和前复权，
+刷新会使用当前口径。HTTP 日线查询和刷新使用 `?adjustflag=2` 选择前复权，
+MCP 工具 `get_stock_daily_bars` 使用 `adjust="forward"`。研究接口包括
 `PUT /api/research/watchlist`、`POST /api/research/universes`、`POST /api/research/screens`、
 `POST /api/research/backtests` 与 `/api/research/export/{kind}/{run_id}`。
 筛选默认 `baseline_v1`，固定池会标记幸存者偏差；证据不足时严格时点模式拒绝运行。
@@ -69,6 +71,16 @@ schema v7–v9 增加研究任务与结果、行情旧版本及财务首次观�
 
 启动后 fetcher 线程自动运行：先初始化股票池（hs300 成分 + 基本信息 + 交易日历 + 行业），然后按批次把日线/财务数据下载到本地 SQLite 事实表。所有 BaoStock 请求仍走唯一 worker 队列，与 MCP 请求共享连接与会话保活。
 
+可以在现有股票池中追加创业板指（399006，100 只）和科创50（000688，50 只）的成份股。
+`snapshots/index-pool-2026-11-17.json` 保存官方名单、名单日期及原始文件 SHA-256。
+在服务容器内运行 `python scripts/import_index_pool.py --snapshot snapshots/index-pool-2026-11-17.json`
+可预览去重后的新增数量；加 `--apply` 才写入当前 `BAOSTOCK_DB_PATH` 并唤醒日线采集。
+运行时需要将 `scripts`、`snapshots` 复制进容器；工具通过容器内的 `/mcp` 获取 BaoStock 基本信息，复用服务的唯一 worker。
+导入会校验两组名单数量、代码所属板块和上市信息，仅追加新证券，保留原池证券和已有行情；
+名单及来源写入 `index_constituents`、`dataset_meta`，快照归档到数据目录的 `pool_snapshots/`。
+新增证券持久保存在 SQLite，重启后继续按既有日线起点、复权方式和财务配置采集。
+这些额外指数名单使用导入快照，成份股调整后需重新取得并导入官方名单；日常行情仍由 fetcher 自动更新。
+
 - 分批次：`BAOSTOCK_FETCH_BATCH_SIZE`（默认 50）只/批；每批完成后回到主循环。
 - **MCP 插队优先**：队列为优先级队列，MCP 查询（priority=0）总排到 fetcher（priority=1）前面；
   后台回填进行时实时查询仍秒级响应（生产实测：fetcher 繁忙时历史查询 ~4s 返回，此前排队可卡数分钟），
@@ -102,10 +114,14 @@ fetcher 使用独立的 `download_usage` 计数，硬顶 = `hard_limit × ratio`
 | `BAOSTOCK_FETCH_DAILY_START_DATE` | `2018-01-01` | 日线回填起点 |
 | `BAOSTOCK_FETCH_FINANCIAL_START_YEAR` | `2022` | 财务回填起点年份（含），倒序补到当前年 |
 | `BAOSTOCK_FETCH_FINANCIAL_DATASETS` | `profit` | 财务 dataset：profit,growth,balance,cash_flow,operation,dupont |
-| `BAOSTOCK_FETCH_ADJUSTFLAGS` | `3` | 日线复权方式：3=不复权,1=后复权,2=前复权 |
+| `BAOSTOCK_FETCH_ADJUSTFLAGS` | `3,2` | 日线复权方式：3=不复权,1=后复权,2=前复权 |
 | `BAOSTOCK_FETCH_INCLUDE_DIVIDENDS` | `false` | 是否回填分红 |
 | `BAOSTOCK_FETCH_INCLUDE_ADJUST_FACTORS` | `false` | 是否回填复权因子 |
 | `BAOSTOCK_FETCH_IDLE_SLEEP_SECONDS` | `300` | 全部追上最新后的空闲轮询间隔 |
+
+若部署的 `.env` 已显式设置 `BAOSTOCK_FETCH_ADJUSTFLAGS=3`，改为 `3,2` 并重建服务即可开始后台回填。
+前复权日线与其他口径共用 `daily_bars`，按 `adjustflag` 存储。前复权补缺或手动刷新时，
+会在同一次 BaoStock 请求中重拉该股票已缓存的前复权日期范围，以便除权除息后同时更新历史价格。
 
 新增 SQLite 事实表：`securities`、`trade_calendar`、`index_constituents`、`financials`、`dividends`、`adjust_factors`、`stock_industry`；任务表 `download_jobs`；预算表 `download_usage`；元数据表 `dataset_meta`。均为 `CREATE TABLE IF NOT EXISTS`，不影响既有表与旧镜像回滚。
 
